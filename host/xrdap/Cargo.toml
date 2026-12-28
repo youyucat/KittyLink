@@ -1,0 +1,21 @@
+[package]
+name = "xrdap"
+description = "XR-DAP 探针的上位机库：传输、CMSIS-DAP 初始化、厂商扩展命令、DWARF 变量解析"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["elf"]
+# 读 ELF 符号和 DWARF 类型
+elf = ["dep:object", "dep:gimli"]
+
+[dependencies]
+nusb = "0.2"
+object = { version = "0.40", optional = true, default-features = false, features = ["read_core", "elf", "std", "compression"] }
+gimli = { version = "0.34", optional = true, default-features = false, features = ["read", "std"] }
+serialport = "4.10"
+mdns-sd = "0.21.6"
+
+[dev-dependencies]
+xrdap-sim = { path = "../xrdap-sim" }

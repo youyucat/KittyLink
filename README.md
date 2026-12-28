@@ -1,0 +1,115 @@
+# KittyLink
+
+KittyLink 是一套基于 Horco DAP_HS ESP32-S3 的“一主多从”USB / 局域网无线调试方案。
+一台电脑通过 USB 独占一块发送端，最多 8 块接收端通过 2.4 GHz 私有链路连接目标板；
+电脑 B、C 经局域网共享这台发送端，分别占用不同接收端槽位。不同用户操作不同目标时，
+网关按 DAP 命令轮转，并对 RTT、寄存器、断点等交互命令优先，对 Flash 等批量传输限时让行。
+
+## 已实现
+
+- Horco DAP_HS 的真实引脚映射和分体式 SWDIO 方向控制：
+  - SWCLK：GPIO37
+  - SWDIO 输出：GPIO47
+  - SWDIO 回读：GPIO35
+  - SGM3157 方向控制：GPIO36，低电平输出、高电平回读
+  - nRESET：GPIO40
+  - TDI / TDO：GPIO39 / GPIO38
+  - UART1 TX / RX：GPIO42 / GPIO41
+  - WS2812：GPIO48
+  - K-A / BOOT：GPIO0，K-B / 配对与清除：GPIO21
+  - USB D- / D+：GPIO19 / GPIO20
+- ESP-IDF 5.5.6 下的 Horco Radio 与 Wi-Fi 两个互斥备用镜像。
+- `0x87` 多槽 Hub 转发命令：每个槽位保留独立的 `HostSession`、SWD 时钟和远端 DAP 状态。
+- 无线 8 槽配对、别名、在线扫描、接收端按键配对与清除。
+- `xrdap-gateway`：独占发送端 USB，提供 TCP 二进制转发、一次性配对码、持久令牌、
+  每槽独占租约、交互优先/批量防饿死调度。
+- EmberProbe 适配：连接网关后在电脑 B、C 本地启动 CMSIS-DAP TCP 桥，现有 OpenOCD、
+  烧录、GDB、RTT、变量采样、外设和 RTOS 功能继续复用。
+
+## 目录
+
+| 路径 | 内容 |
+| --- | --- |
+| `firmware/esp32sx` | Horco ESP32-S3 固件工程 |
+| `firmware/common`, `firmware/tests` | 共有固件逻辑与宿主单元测试 |
+| `third_party/xrdap-core` | 多槽 RadioLink、0x87 Hub、采样与厂商协议 |
+| `third_party/libxr` | 固件依赖，包含 ESP-IDF 5.5.6 GDMA 枚举兼容修复 |
+| `host/xrdap-gateway` | 电脑 A 的 USB→LAN 网关 |
+| `host/xrdap` | 网关使用的 XR-DAP 主机库 |
+| `firmware/bin` | 已编译的合并固件 |
+| `host/bin` | Windows x64 网关可执行文件 |
+| `scripts` | 固件和网关构建脚本 |
+| `docs` | 硬件、架构、协议与烧录说明 |
+
+## 工作方式
+
+1. 每块 Horco 板烧写同一份 `xrdap-horco-s3-radio.bin`。连接电脑 USB 的板作为发送端，
+   连接目标且未被 USB 主机占用的板作为接收端。
+2. 发送端在电脑 A 上独占一块接收端槽位；电脑 B、C 不直接接触发送端 USB，而是连接
+   `xrdap-gateway` 的 TCP 端口。
+3. 不同接收端可由不同客户端同时持有租约。发送端一次只处理一条无线 DAP 命令，但会在
+   客户端和槽位之间调度，因此交互延迟可测，两个客户端不会共享或清除彼此的 DAP 会话。
+4. 单个槽位同一时间只有一个独占租约，第二个客户端会收到明确的 `busy` 错误。
+
+“并行”是数据包/命令级分时，不是 ESP32-S3 上两套独立射频或两套独立 SWD 硬件同时满速。
+单客户端独占全部可用链路带宽；多客户端共享总带宽。
+
+## 快速开始
+
+电脑 A：
+
+```powershell
+.\host\bin\xrdap-gateway.exe --listen 0.0.0.0:8765
+```
+
+网关会打印六位一次性配对码。用 USB 序列号在插有多块探针时明确指定发送端：
+
+```powershell
+.\host\bin\xrdap-gateway.exe --serial <发送端序列号> --listen 0.0.0.0:8765
+```
+
+接收端配对：接收端只需接目标板或独立供电，不需要接电脑 USB。未配置时短按目标接收端的
+K-B（GPIO21）后松手，LED 快闪表示参与本次配对；已配置时按住 3 秒再松手重新配对，
+按住 6 秒清除本机接收端身份。K-A / GPIO0 保留给 ESP32-S3 下载模式。
+
+电脑 B、C 在已安装 KittyLink 适配的 EmberProbe 中执行：
+
+1. `KittyLink: 连接接收端`
+2. 输入电脑 A 的地址，例如 `192.168.1.20:8765`
+3. 首次输入网关打印的六位配对码，之后使用工作区保存的持久令牌
+4. 选择接收端槽位
+
+随后按 EmberProbe 原有流程选择目标 MCU 并烧录、调试或采集 RTT/变量。
+
+## 构建
+
+需要 ESP-IDF 5.5.6 和 Rust 1.85 或更新版本。
+
+```powershell
+.\scripts\build-all.ps1 -IdfPath D:\esp\v5.5.6\esp-idf
+```
+
+只构建主机网关：
+
+```powershell
+cd host
+cargo test -p xrdap-gateway
+cargo build --release -p xrdap-gateway
+```
+
+## 验证边界
+
+本仓库的自动测试已验证：
+
+- 两个 ESP32-S3 固件镜像在 ESP-IDF 5.5.6 下完整编译、链接并生成合并镜像。
+- SWD 分体引脚电气状态、多槽持久化、配对手势、Hub 两槽交错与独立会话。
+- `xrdap-core` Windows 可运行的 211 个协议/无线电/厂商扩展用例。
+- 网关认证、一次性配对码、持久令牌、独占租约、TCP 端到端转发和调度公平性。
+- EmberProbe 的虚拟探针、OpenOCD CMSIS-DAP TCP 参数与本地桥测试。
+
+真实硬件上的无线距离、板间吞吐、目标 Flash/GDB/RTT 和长时间稳定性仍需使用实物验收。
+自动测试和交叉编译不能替代这一步。
+
+## 许可证
+
+Apache-2.0。第三方来源与本地修改见 `third_party/UPSTREAM.md`。

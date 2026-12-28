@@ -1,0 +1,45 @@
+menu "XR-DAP"
+
+    choice XRDAP_BOARD
+        prompt "Board"
+        default XRDAP_BOARD_S2 if IDF_TARGET_ESP32S2
+        default XRDAP_BOARD_DEFAULT
+        help
+            Pin assignment of the build. See firmware/esp32sx/main/config.hpp.
+
+        config XRDAP_BOARD_DEFAULT
+            bool "ESP32-S3 dev board: SWCLK GPIO5, SWDIO GPIO4, nRESET GPIO6, TDI/TDO GPIO7/8, UART1 GPIO17/18, serial link on UART0"
+            depends on IDF_TARGET_ESP32S3
+
+        config XRDAP_BOARD_LITE
+            bool "Wireless DAP Lite: SWCLK GPIO37, SWDIO GPIO47 through an SGM3157, no USB-UART"
+            depends on IDF_TARGET_ESP32S3
+
+        config XRDAP_BOARD_XRLINK_S3
+            bool "XRLINK-S3: SWCLK GPIO4, SWDIO GPIO5, nRESET GPIO6, 8x WS2812 GPIO48, USER GPIO21, no USB-UART"
+            depends on IDF_TARGET_ESP32S3
+
+        config XRDAP_BOARD_HORCO_S3
+            bool "Horco DAP_HS ESP32-S3: SWCLK GPIO37, buffered SWDIO GPIO47/35/36, nRESET/UART/LED/KEY"
+            depends on IDF_TARGET_ESP32S3
+
+        config XRDAP_BOARD_S2
+            bool "ESP32-S2 board: SWCLK GPIO37, SWDIO GPIO35, nRESET GPIO40, no USB-UART"
+            depends on IDF_TARGET_ESP32S2
+    endchoice
+
+    choice XRDAP_WIRELESS_MODE
+        prompt "Wireless firmware mode"
+        default XRDAP_MODE_WIFI
+        help
+            Select standalone Wi-Fi STA+TCP probe or point-to-point RadioLink probe (ESP32-S3 only).
+
+        config XRDAP_MODE_WIFI
+            bool "Standalone Wi-Fi STA + TCP probe (default)"
+
+        config XRDAP_MODE_RADIO
+            bool "Point-to-point RadioLink probe (ESP32-S3 only, no STA/TCP/mDNS)"
+            depends on IDF_TARGET_ESP32S3
+    endchoice
+
+endmenu

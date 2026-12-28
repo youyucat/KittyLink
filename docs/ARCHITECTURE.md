@@ -1,0 +1,70 @@
+# 架构
+
+## 数据路径
+
+```text
+电脑 B/C EmberProbe
+  -> 本机回环 CMSIS-DAP TCP 桥
+  -> KittyLink TCP (KLY1 二进制帧)
+  -> 电脑 A xrdap-gateway
+  -> USB DAP 0x87 Hub 命令
+  -> ESP32-S3 发送端 HubHost[slot]
+  -> 多槽 RadioLink
+  -> 接收端 RemoteLink
+  -> SWD 目标
+```
+
+发送端为每个槽位保存独立的 `HostSession`、SWD 时钟、链路身份和会话号。关闭或超时一个
+槽位只结束该槽位，不调用其他槽位的远端 `DAP_Disconnect`。
+
+## 0x87 Hub 命令
+
+请求：
+
+```text
+87 op slot len_lo len_hi dap_packet...
+```
+
+响应：
+
+```text
+87 status slot len_lo len_hi dap_reply...
+```
+
+- `op=1`：向槽位转发一条 CMSIS-DAP 包。
+- `op=2`：释放该槽位远端会话，请求体固定为 3 字节。
+- 状态：0 成功，1 请求错误，2 槽位未配置，3 射频或远端失败。
+- 单条 DAP 包最大 1019 字节，使带 5 字节 Hub 头的 USB 包不超过 1024 字节。
+
+`DAP_Info` 支持能力位 bit8。旧固件没有该位时，网关拒绝启动而不是让调试请求落到本机目标。
+
+## 网关协议
+
+TCP 帧格式：
+
+```text
+4 字节 "KLY1" + 1 字节 type + 4 字节 length_le + payload
+```
+
+- `0x01/0x81` HELLO：认证、返回持久令牌和槽位列表。
+- `0x02/0x82` LEASE：取得一个接收端的独占租约。
+- `0x03/0x83` RELEASE：释放租约并结束远端会话。
+- `0x04/0x84` SLOTS：查询槽位别名、在线、RSSI 和忙碌状态。
+- `0x05/0x85` DAP：`[slot][dap...]` → `[status][reply...]`。
+- `0x06/0x86` PING。
+
+首次配对码只使用一次。持久令牌随机生成 32 字节，网关只在状态文件中保存 SHA-256。
+
+## 调度与并行
+
+同一接收端只能有一个客户端租约，因此不同电脑不会改写同一个目标的 DAP/RTT 状态。
+不同接收端可以同时持有租约。网关把每条 DAP 包放入公平队列：
+
+- `DAP_TransferBlock` 等大包归为批量类。
+- 其余连接、寄存器、断点、内存和采样请求归为交互类。
+- 默认连续服务 4 条交互命令后，让一条批量命令执行；`DAP_TransferBlock` 无法长期饿死。
+- 单客户端时队列无竞争，直接使用完整链路带宽。
+- `--interactive-burst` 可调整交互权重。
+
+ESP32-S3 只有一套 2.4 GHz 射频和一套发送端 SWD/USB 路径，所以“并行”是命令级公平分时，
+不是多套物理硬件独立满速。

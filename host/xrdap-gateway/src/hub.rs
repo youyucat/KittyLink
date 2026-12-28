@@ -1,0 +1,192 @@
+use std::fmt;
+use std::time::Duration;
+
+use xrdap::raw::control::{
+    parse_radio_peer_slot, parse_radio_peer_summary, radio_peer_slot_request,
+    radio_peers_summary_request, OP_RADIO_PEERS,
+};
+use xrdap::raw::transport::Transport;
+
+use crate::protocol::SlotInfo;
+
+pub const HUB_COMMAND: u8 = 0x87;
+pub const HUB_FEATURE: u32 = 1 << 8;
+const HUB_FORWARD: u8 = 1;
+const HUB_CLOSE: u8 = 2;
+const HUB_OVERHEAD: usize = 5;
+const HUB_MAX_DAP_PACKET: usize = 1024 - HUB_OVERHEAD;
+
+#[derive(Debug)]
+pub enum HubError {
+    Transport(String),
+    Protocol(String),
+    Radio(String),
+    Unsupported(String),
+}
+
+impl fmt::Display for HubError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Transport(message)
+            | Self::Protocol(message)
+            | Self::Radio(message)
+            | Self::Unsupported(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for HubError {}
+
+pub struct HubClient<T: Transport> {
+    transport: T,
+    timeout: Duration,
+}
+
+impl<T: Transport> HubClient<T> {
+    pub fn new(transport: T, timeout: Duration) -> Self {
+        Self { transport, timeout }
+    }
+
+    pub fn list_slots(&mut self) -> Result<Vec<SlotInfo>, HubError> {
+        let request = radio_peers_summary_request();
+        let raw = self
+            .transport
+            .control(&request)
+            .map_err(|error| HubError::Transport(error.to_string()))?
+            .ok_or_else(|| HubError::Unsupported("probe has no control port".into()))?;
+        let summary =
+            parse_radio_peer_summary(OP_RADIO_PEERS, &raw).map_err(|e| HubError::Protocol(e.to_string()))?;
+        let mut slots = Vec::new();
+        for slot in 0..summary.slot_count {
+            if summary.valid_mask & (1 << slot) == 0 {
+                continue;
+            }
+            let request = radio_peer_slot_request(slot).map_err(|e| HubError::Protocol(e.to_string()))?;
+            let raw = self
+                .transport
+                .control(&request)
+                .map_err(|error| HubError::Transport(error.to_string()))?
+                .ok_or_else(|| HubError::Unsupported("probe has no control port".into()))?;
+            let detail =
+                parse_radio_peer_slot(&raw).map_err(|e| HubError::Protocol(e.to_string()))?;
+            slots.push(SlotInfo {
+                slot,
+                valid: detail.valid,
+                online: detail.online,
+                alias: detail.alias,
+                rssi: detail.rssi,
+                busy: false,
+            });
+        }
+        Ok(slots)
+    }
+
+    pub fn ensure_hub_support(&mut self) -> Result<(), HubError> {
+        self.transport
+            .send(&[0x80])
+            .map_err(|error| HubError::Transport(error.to_string()))?;
+        let response = self
+            .transport
+            .recv(self.timeout)
+            .map_err(|error| HubError::Transport(error.to_string()))?;
+        if response.len() < 7 || response[0] != 0x80 || response[1] != 0 {
+            return Err(HubError::Protocol(
+                "vendor capability query failed".into(),
+            ));
+        }
+        let features = u32::from_le_bytes(response[3..7].try_into().expect("feature bytes"));
+        if features & HUB_FEATURE == 0 {
+            return Err(HubError::Unsupported(
+                "transmitter firmware does not provide the KittyLink 0x87 Hub command".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn forward(&mut self, slot: u8, dap: &[u8]) -> Result<Vec<u8>, HubError> {
+        if slot >= 8 {
+            return Err(HubError::Protocol(format!("slot {slot} is outside 0..7")));
+        }
+        if dap.is_empty() || dap.len() > HUB_MAX_DAP_PACKET {
+            return Err(HubError::Protocol(format!(
+                "DAP packet size {} is outside 1..={HUB_MAX_DAP_PACKET}",
+                dap.len()
+            )));
+        }
+        let mut request = Vec::with_capacity(HUB_OVERHEAD + dap.len());
+        request.extend_from_slice(&[HUB_COMMAND, HUB_FORWARD, slot]);
+        request.extend_from_slice(&(dap.len() as u16).to_le_bytes());
+        request.extend_from_slice(dap);
+        self.transport
+            .send(&request)
+            .map_err(|error| HubError::Transport(error.to_string()))?;
+        let response = self
+            .transport
+            .recv(self.timeout)
+            .map_err(|error| HubError::Transport(error.to_string()))?;
+        parse_hub_response(&response, slot)
+    }
+
+    pub fn close(&mut self, slot: u8) -> Result<(), HubError> {
+        self.transport
+            .send(&[HUB_COMMAND, HUB_CLOSE, slot])
+            .map_err(|error| HubError::Transport(error.to_string()))?;
+        let response = self
+            .transport
+            .recv(self.timeout)
+            .map_err(|error| HubError::Transport(error.to_string()))?;
+        parse_hub_response(&response, slot).map(|_| ())
+    }
+
+    pub fn into_inner(self) -> T {
+        self.transport
+    }
+}
+
+pub fn parse_hub_response(response: &[u8], expected_slot: u8) -> Result<Vec<u8>, HubError> {
+    if response.len() < HUB_OVERHEAD || response[0] != HUB_COMMAND {
+        return Err(HubError::Protocol("malformed 0x87 Hub response".into()));
+    }
+    if response[2] != expected_slot {
+        return Err(HubError::Protocol(format!(
+            "Hub answered for slot {}, expected {expected_slot}",
+            response[2]
+        )));
+    }
+    let status = response[1];
+    let len = u16::from_le_bytes([response[3], response[4]]) as usize;
+    if response.len() != HUB_OVERHEAD + len {
+        return Err(HubError::Protocol("Hub reply length does not match frame".into()));
+    }
+    if status != 0 {
+        let text = match status {
+            1 => "bad Hub request",
+            2 => "slot is not configured",
+            3 => "radio or remote target did not answer",
+            _ => "unknown Hub error",
+        };
+        return Err(HubError::Radio(text.into()));
+    }
+    if len == 0 {
+        return Err(HubError::Protocol("Hub returned an empty DAP reply".into()));
+    }
+    Ok(response[HUB_OVERHEAD..].to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn response_validation_checks_slot_and_length() {
+        let ok = [0x87, 0, 2, 2, 0, 0x02, 0x00];
+        assert_eq!(parse_hub_response(&ok, 2).unwrap(), [0x02, 0x00]);
+        assert!(parse_hub_response(&ok, 1).is_err());
+        assert!(parse_hub_response(&ok[..6], 2).is_err());
+        let radio_error = [0x87, 3, 2, 0, 0];
+        assert!(matches!(
+            parse_hub_response(&radio_error, 2),
+            Err(HubError::Radio(_))
+        ));
+    }
+}

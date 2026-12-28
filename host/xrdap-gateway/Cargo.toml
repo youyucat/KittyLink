@@ -1,0 +1,20 @@
+[package]
+name = "xrdap-gateway"
+description = "KittyLink USB-to-LAN gateway for multi-client XR-DAP radio debugging"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "xrdap-gateway"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+xrdap = { workspace = true }
+clap = { workspace = true }
+ctrlc = "3.4"
+getrandom = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"

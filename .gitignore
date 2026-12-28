@@ -1,0 +1,10 @@
+build/
+build-*/
+sdkconfig
+sdkconfig.old
+managed_components/
+dependencies.lock.*.tmp
+target/
+.cache/
+node_modules/
+*.log

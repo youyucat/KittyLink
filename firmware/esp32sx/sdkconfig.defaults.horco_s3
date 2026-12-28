@@ -1,0 +1,3 @@
+# Horco DAP_HS ESP32-S3FN8 board overlay.
+# SWCLK GPIO37; buffered SWDIO output GPIO47, readback GPIO35, direction GPIO36.
+CONFIG_XRDAP_BOARD_HORCO_S3=y

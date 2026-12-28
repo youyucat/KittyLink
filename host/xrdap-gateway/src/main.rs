@@ -1,0 +1,108 @@
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use clap::Parser;
+use xrdap::raw::transport::usb::UsbTransport;
+use xrdap_gateway::auth::AuthStore;
+use xrdap_gateway::core::spawn_core;
+use xrdap_gateway::hub::HubClient;
+use xrdap_gateway::server::{serve, SharedState};
+
+#[derive(Debug, Parser)]
+#[command(name = "xrdap-gateway", about = "KittyLink multi-client wireless debug gateway")]
+struct Args {
+    /// TCP address to listen on.
+    #[arg(long, default_value = "0.0.0.0:8765")]
+    listen: String,
+
+    /// USB serial number of the transmitter probe. The only attached probe is used when omitted.
+    #[arg(long)]
+    serial: Option<String>,
+
+    /// File storing hashed persistent access tokens.
+    #[arg(long)]
+    state: Option<PathBuf>,
+
+    /// Initial six-digit one-time pairing code.
+    #[arg(long)]
+    pair_code: Option<String>,
+
+    /// Disable pairing/token authentication. Intended only for isolated lab networks.
+    #[arg(long)]
+    no_auth: bool,
+
+    /// Remove all stored gateway access tokens and exit.
+    #[arg(long)]
+    revoke_all: bool,
+
+    /// Interactive DAP commands served before one bulk slot gets a turn.
+    #[arg(long, default_value_t = 4)]
+    interactive_burst: usize,
+
+    /// Timeout for one USB/radio exchange.
+    #[arg(long, default_value_t = 3)]
+    timeout_seconds: u64,
+}
+
+fn main() {
+    if let Err(error) = run(Args::parse()) {
+        eprintln!("xrdap-gateway: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+    let state_path = args.state.or_else(AuthStore::default_state_path);
+    let mut auth = AuthStore::load(state_path, args.pair_code.as_deref(), args.no_auth)?;
+    if args.revoke_all {
+        auth.revoke_all()?;
+        println!("KittyLink persistent tokens revoked");
+        return Ok(());
+    }
+
+    let timeout = Duration::from_secs(args.timeout_seconds.max(1));
+    let transport = UsbTransport::open(args.serial.as_deref())?;
+    let mut hub = HubClient::new(transport, timeout);
+    hub.ensure_hub_support()?;
+    let initial_slots = hub.list_slots()?;
+    let transport = hub.into_inner();
+
+    let (core_tx, _core_thread) = spawn_core(transport, args.interactive_burst, timeout);
+    let shared = Arc::new(SharedState::new(auth, core_tx));
+    let listener = TcpListener::bind(&args.listen)?;
+    let endpoint = listener.local_addr()?;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    {
+        let shutdown = Arc::clone(&shutdown);
+        ctrlc::set_handler(move || shutdown.store(true, Ordering::Release))?;
+    }
+
+    println!("KittyLink gateway listening on {endpoint}");
+    if args.no_auth {
+        println!("Authentication: disabled");
+    } else {
+        println!(
+            "Pairing code (one use): {}",
+            shared.auth.lock().map_err(|_| "authentication table is poisoned")?.pairing_code()
+        );
+    }
+    if initial_slots.is_empty() {
+        println!("Configured receiver slots: none yet");
+    } else {
+        println!("Configured receiver slots:");
+        for slot in &initial_slots {
+            println!(
+                "  {}: {} [{}]",
+                slot.slot,
+                if slot.alias.is_empty() { "(no alias)" } else { &slot.alias },
+                if slot.online { "online" } else { "offline" }
+            );
+        }
+    }
+
+    serve(listener, shared, shutdown)?;
+    Ok(())
+}

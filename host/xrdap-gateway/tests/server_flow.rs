@@ -1,0 +1,211 @@
+use std::collections::VecDeque;
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use xrdap::raw::control::{OP_RADIO_PEERS, STATUS_OK};
+use xrdap::raw::transport::Transport;
+use xrdap_gateway::auth::AuthStore;
+use xrdap_gateway::core::spawn_core;
+use xrdap_gateway::protocol::{
+    read_frame, write_frame, FrameType, HelloRequest, HelloResponse, LeaseRequest, LeaseResponse,
+    PingResponse, SlotInfo, SlotsResponse,
+};
+use xrdap_gateway::server::{serve, SharedState};
+
+#[derive(Default)]
+struct FakeState {
+    closed_slots: Vec<u8>,
+    forwarded: Vec<(u8, Vec<u8>)>,
+}
+
+struct FakeTransport {
+    pending: VecDeque<Vec<u8>>,
+    state: Arc<Mutex<FakeState>>,
+}
+
+impl FakeTransport {
+    fn new(state: Arc<Mutex<FakeState>>) -> Self {
+        Self {
+            pending: VecDeque::new(),
+            state,
+        }
+    }
+}
+
+impl Transport for FakeTransport {
+    fn send(&mut self, request: &[u8]) -> xrdap::Result<()> {
+        match request {
+            [0x80] => {
+                let mut response = vec![0x80, 0x00, 0x02];
+                let features = 0x0F_u32 | (1 << 6) | (1 << 7) | (1 << 8);
+                response.extend_from_slice(&features.to_le_bytes());
+                response.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+                self.pending.push_back(response);
+            }
+            [0x87, 1, slot, len_lo, len_hi, dap @ ..] => {
+                let len = u16::from_le_bytes([*len_lo, *len_hi]) as usize;
+                if len != dap.len() {
+                    return Err(xrdap::Error::protocol("bad fake Hub request"));
+                }
+                self.state
+                    .lock()
+                    .unwrap()
+                    .forwarded
+                    .push((*slot, dap.to_vec()));
+                let mut response = vec![0x87, 0, *slot];
+                response.extend_from_slice(&(dap.len() as u16).to_le_bytes());
+                response.extend_from_slice(dap);
+                self.pending.push_back(response);
+            }
+            [0x87, 2, slot] => {
+                self.state.lock().unwrap().closed_slots.push(*slot);
+                self.pending.push_back(vec![0x87, 0, *slot, 0, 0]);
+            }
+            _ => return Err(xrdap::Error::protocol("unexpected request in fake transport")),
+        }
+        Ok(())
+    }
+
+    fn recv(&mut self, _timeout: Duration) -> xrdap::Result<Vec<u8>> {
+        self.pending
+            .pop_front()
+            .ok_or_else(|| xrdap::Error::Timeout("no fake response queued".into()))
+    }
+
+    fn describe(&self) -> String {
+        "Fake KittyLink transmitter".into()
+    }
+
+    fn control(&mut self, request: &[u8]) -> xrdap::Result<Option<Vec<u8>>> {
+        let response = match request {
+            [OP_RADIO_PEERS] => {
+                let mut out = vec![OP_RADIO_PEERS, STATUS_OK, 8, 0, 0b0000_0011, 0b0000_0001];
+                out.extend_from_slice(&[-128i8; 8].map(|value| value as u8));
+                out
+            }
+            [OP_RADIO_PEERS, 0] => slot_detail(0, true, "motor-a"),
+            [OP_RADIO_PEERS, 1] => slot_detail(1, false, "sensor-b"),
+            _ => return Err(xrdap::Error::protocol("unexpected control request")),
+        };
+        Ok(Some(response))
+    }
+}
+
+fn slot_detail(slot: u8, online: bool, alias: &str) -> Vec<u8> {
+    let mut out = vec![OP_RADIO_PEERS, STATUS_OK, slot, 1, 0, u8::from(online), (-42i8) as u8];
+    out.extend_from_slice(&(0x1000u32 + slot as u32).to_le_bytes());
+    out.extend_from_slice(&[slot; 12]);
+    let mut alias_bytes = [0u8; 16];
+    alias_bytes[..alias.len()].copy_from_slice(alias.as_bytes());
+    out.extend_from_slice(&alias_bytes);
+    out
+}
+
+fn write_json<T: serde::Serialize>(stream: &mut TcpStream, kind: FrameType, value: &T) {
+    let bytes = serde_json::to_vec(value).unwrap();
+    write_frame(stream, kind, &bytes).unwrap();
+}
+
+fn hello(stream: &mut TcpStream, code: &str, token: &str) -> HelloResponse {
+    write_json(
+        stream,
+        FrameType::Hello,
+        &HelloRequest {
+            version: 1,
+            client: "integration-test".into(),
+            pairing_code: code.into(),
+            token: token.into(),
+        },
+    );
+    let frame = read_frame(stream).unwrap().unwrap();
+    assert_eq!(frame.kind, FrameType::HelloResponse);
+    serde_json::from_slice(&frame.payload).unwrap()
+}
+
+fn lease(stream: &mut TcpStream, slot: u8) -> LeaseResponse {
+    write_json(stream, FrameType::Lease, &LeaseRequest { slot });
+    let frame = read_frame(stream).unwrap().unwrap();
+    assert_eq!(frame.kind, FrameType::LeaseResponse);
+    serde_json::from_slice(&frame.payload).unwrap()
+}
+
+#[test]
+fn authenticated_clients_hold_separate_slots_and_forward_interleaved_dap() {
+    let fake = Arc::new(Mutex::new(FakeState::default()));
+    let transport = FakeTransport::new(Arc::clone(&fake));
+    let (core_tx, _core_thread) = spawn_core(transport, 2, Duration::from_secs(1));
+    let auth = AuthStore::load(None, Some("123456"), false).unwrap();
+    let shared = Arc::new(SharedState::new(auth, core_tx));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    {
+        let shared = Arc::clone(&shared);
+        let shutdown = Arc::clone(&shutdown);
+        thread::spawn(move || serve(listener, shared, shutdown).unwrap());
+    }
+
+    let mut pc_b = TcpStream::connect(address).unwrap();
+    let paired = hello(&mut pc_b, "123456", "");
+    assert!(paired.ok);
+    let token = paired.token.unwrap();
+    assert_eq!(paired.slots.len(), 2);
+
+    let mut pc_c = TcpStream::connect(address).unwrap();
+    let reused = hello(&mut pc_c, "", &token);
+    assert!(reused.ok);
+
+    let mut pc_d = TcpStream::connect(address).unwrap();
+    assert!(hello(&mut pc_d, "", &token).ok);
+
+    assert!(lease(&mut pc_b, 0).ok);
+    assert!(!lease(&mut pc_b, 1).ok, "one client owns at most one slot");
+    assert!(lease(&mut pc_c, 1).ok);
+    let busy = lease(&mut pc_d, 0);
+    assert!(!busy.ok);
+    assert!(busy.error.unwrap().contains("busy"));
+
+    write_frame(&mut pc_b, FrameType::Dap, &[0, 0x02, 0x01]).unwrap();
+    write_frame(&mut pc_c, FrameType::Dap, &[1, 0x05, 0x20, 0x00]).unwrap();
+    let b_answer = read_frame(&mut pc_b).unwrap().unwrap();
+    let c_answer = read_frame(&mut pc_c).unwrap().unwrap();
+    assert_eq!(b_answer.kind, FrameType::DapResponse);
+    assert_eq!(&b_answer.payload, &[0, 0x02, 0x01]);
+    assert_eq!(&c_answer.payload, &[0, 0x05, 0x20, 0x00]);
+
+    write_vector(&mut pc_b, FrameType::Slots);
+    let slots_frame = read_frame(&mut pc_b).unwrap().unwrap();
+    assert_eq!(slots_frame.kind, FrameType::SlotsResponse);
+    let slots: SlotsResponse = serde_json::from_slice(&slots_frame.payload).unwrap();
+    assert!(slots.ok);
+    let busy_slots = slots.slots.iter().filter(|slot: &&SlotInfo| slot.busy).count();
+    assert_eq!(busy_slots, 2);
+
+    write_vector(&mut pc_b, FrameType::Ping);
+    let ping_frame = read_frame(&mut pc_b).unwrap().unwrap();
+    assert_eq!(ping_frame.kind, FrameType::PingResponse);
+    let ping: PingResponse = serde_json::from_slice(&ping_frame.payload).unwrap();
+    assert!(ping.ok);
+
+    drop(pc_b);
+    drop(pc_c);
+    drop(pc_d);
+    for _ in 0..50 {
+        if fake.lock().unwrap().closed_slots.len() >= 2 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    shutdown.store(true, Ordering::Release);
+    let state = fake.lock().unwrap();
+    assert_eq!(state.forwarded.len(), 2);
+    assert!(state.closed_slots.contains(&0));
+    assert!(state.closed_slots.contains(&1));
+}
+
+fn write_vector(stream: &mut TcpStream, kind: FrameType) {
+    write_frame(stream, kind, &[]).unwrap();
+}
