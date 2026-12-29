@@ -234,24 +234,34 @@ class RadioPort
     {
       return false;
     }
-    const uint8_t sequence = NextSequence();
-    const uint32_t begin = NowUs();
-    do
+    const auto probe = [&](bool renew_only, uint32_t budget_us)
     {
-      SendPing(kPing, sequence, 0U, true);
-      const uint32_t deadline = NowUs() + PingWaitUs();
-      while (static_cast<int32_t>(deadline - NowUs()) > 0)
+      if (budget_us == 0U)
       {
-        radio_.Poll();
-        uint16_t echoed = 0U;
-        const int n = radio_.Receive(rx_);
-        if (n > 0 && rx_[0] == kPong && rx_[1] == sequence && ParsePing(rx_, n, echoed))
-        {
-          return true;
-        }
+        return false;
       }
-    } while (NowUs() - begin < timeout_us);
-    return false;
+      const uint8_t sequence = NextSequence();
+      const uint32_t begin = NowUs();
+      do
+      {
+        SendPing(kPing, sequence, 0U, renew_only);
+        const uint32_t deadline = NowUs() + PingWaitUs();
+        while (static_cast<int32_t>(deadline - NowUs()) > 0)
+        {
+          radio_.Poll();
+          uint16_t echoed = 0U;
+          const int n = radio_.Receive(rx_);
+          if (n > 0 && rx_[0] == kPong && rx_[1] == sequence && ParsePing(rx_, n, echoed))
+          {
+            return true;
+          }
+        }
+      } while (NowUs() - begin < budget_us);
+      return false;
+    };
+    const uint32_t renew_budget = timeout_us > 6000U ? timeout_us * 2U / 3U : timeout_us;
+    const uint32_t legacy_budget = timeout_us - renew_budget;
+    return probe(true, renew_budget) || probe(false, legacy_budget);
   }
 
   /// 主机：wait_us 内等一个 kind 类型、序号为 sequence 的包，收到时它在 Rx() 里 / Host:

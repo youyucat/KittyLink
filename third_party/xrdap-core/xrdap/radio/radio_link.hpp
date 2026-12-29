@@ -1074,7 +1074,7 @@ class RadioLink
   }
 
   static constexpr uint32_t kSlotSaveDebounceUs = 600'000U;
-  static constexpr uint32_t kPeerScanPingUs = 12'000U;
+  static constexpr uint32_t kPeerScanPingUs = 30'000U;
   static constexpr uint32_t kStartRetryIntervalUs = 500'000U;
 
   void RequestPairingInternal()
