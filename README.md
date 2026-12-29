@@ -56,6 +56,7 @@ KittyLink 自己的网关、固件产物、插件资源和用户文档统一使�
 - `0x87` 多槽 Hub：每个槽位保留独立 DAP 会话、SWD 时钟和远端状态。
 - `kittylink-gateway`：独占发送端 USB，提供 TCP 网关、认证令牌、槽位租约和公平调度。
 - 同槽位 FIFO 排队与自动交接：A 正在烧录时 B、C 可以排队，A 让出后 B 接入，B 让出后 C 接入。
+- 单电脑多槽接入：同一台电脑可同时持有多个接收端的虚拟探针，不需要为每个接收端准备物理探针。
 - EmberProbe 虚拟 CMSIS-DAP TCP 探针：复用原版 OpenOCD、烧录、调试、RTT、采样、外设和 RTOS 功能。
 - `0x88` 目标 UART：按槽位访问接收端 UART1（TX GPIO42 / RX GPIO41），支持参数配置和双向读写。
 - 串口等待仲裁：同一槽位正在烧录、调试、RTT 或采样时，UART 返回等待，不打断当前操作。
@@ -159,13 +160,13 @@ Get-FileHash host\bin\kittylink-gateway.exe -Algorithm SHA256
 三台电脑都需要安装带 KittyLink 适配的 EmberProbe 插件。当前发布包为：
 
 ```text
-KittyLink-EmberProbe-0.9.16-win32-x64.vsix
+KittyLink-EmberProbe-0.9.17-win32-x64.vsix
 ```
 
 在 VS Code 中安装：
 
 ```powershell
-code --install-extension KittyLink-EmberProbe-0.9.16-win32-x64.vsix
+code --install-extension KittyLink-EmberProbe-0.9.17-win32-x64.vsix
 ```
 
 也可以在 VS Code 扩展面板中使用“从 VSIX 安装”，然后重载窗口。
@@ -281,6 +282,11 @@ Test-NetConnection 192.168.1.20 -Port 8765
 - “调试器配置”中出现 `KittyLink CMSIS-DAP` 虚拟探针。
 - 插件会把虚拟探针作为当前探针。
 - 电脑 A 的网关继续持有发送端 USB，不需要人工切换。
+
+需要同一台电脑同时读取多个接收端时，在已连接一个槽位后点击“连接全部在线”。插件会为其他
+空闲且已配对的接收端分别建立客户端连接、独占租约和虚拟探针。Agent 可通过 `probe_list`
+看到多个 `kittylink-slot-N` 探针，并使用 `probe_select` 选择不同接收端读取；所有槽位共享
+发送端的单套射频，由网关按无线命令公平调度。
 
 ## 第五步：烧录和调试目标 MCU
 

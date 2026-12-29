@@ -83,6 +83,7 @@ RoboMaster 机器人通常包含底盘、云台、发射机构、裁判系统接
 - 同一槽位探针忙碌时，UART 请求返回等待，不打断烧录、调试、RTT 或采样。
 - 网关支持一次性或固定六位配对码、持久令牌和授权撤销。
 - 插件侧栏提供接收端槽位、连接状态、配对、别名、串口和网关状态管理。
+- 同一台电脑可同时连接多个接收端槽位，并为每个槽位创建独立虚拟 CMSIS-DAP 探针。
 
 ## 系统架构
 
@@ -251,7 +252,7 @@ python -m esptool --chip esp32s3 -p COM5 -b 460800 `
 “MCU 配置 → 硬件后端”选择 **OpenOCD**。
 
 ```powershell
-code --install-extension KittyLink-EmberProbe-0.9.16-win32-x64.vsix
+code --install-extension KittyLink-EmberProbe-0.9.17-win32-x64.vsix
 ```
 
 ### 3. 配置电脑 A 的发送端网关
@@ -287,6 +288,10 @@ K-B / GPIO21；K-A / GPIO0 仅用于下载模式。
 
 连接成功后，插件会保存持久令牌，并创建本地 CMSIS-DAP TCP 虚拟探针。电脑 B、C 不需要
 在本地插入物理发送端。
+
+如果一台电脑需要同时读取多个目标板，在连接首个槽位后点击“连接全部在线”。插件会为其他
+空闲在线槽位创建独立客户端连接和虚拟探针；Agent 可通过 `probe_list` 看到多个
+`kittylink-slot-N`，再用 `probe_select` 切换并读取对应目标。发送端射频仍由网关统一调度。
 
 ### 6. 烧录、调试和读取 UART
 
