@@ -3,6 +3,7 @@
 
 #include "target_uart_protocol.hpp"
 #include "test.hpp"
+#include "xrdap/radio/hub_protocol.hpp"
 
 #define CHECK_EQ(a, b) CHECK((a) == (b))
 
@@ -34,6 +35,22 @@ TEST(target_uart_protocol_lengths_and_limits)
   CHECK(TargetUartProtocol::RequestLength(close, sizeof(close), len));
   CHECK_EQ(len, 2U);
   CHECK(!TargetUartProtocol::RequestLength(hello, 1U, len));
+}
+
+TEST(hub_dap_info_packet_size_is_clamped)
+{
+  using namespace XrDap::Radio;
+  uint8_t response[] = {0x00U, 0x02U, 0x00U, 0x04U};
+  ClampDapInfoPacketSizeResponse(reinterpret_cast<const uint8_t*>("\x00\xFF"), 2U,
+                                 response, sizeof(response));
+  CHECK_EQ(response[2], 0xFBU);
+  CHECK_EQ(response[3], 0x03U);
+
+  uint8_t small[] = {0x00U, 0x02U, 0x00U, 0x02U};
+  ClampDapInfoPacketSizeResponse(reinterpret_cast<const uint8_t*>("\x00\xFF"), 2U,
+                                 small, sizeof(small));
+  CHECK_EQ(small[2], 0x00U);
+  CHECK_EQ(small[3], 0x02U);
 }
 
 }  // namespace

@@ -50,6 +50,7 @@ class RadioPort
   /// identity on the control channel; true on success.
   bool Start(Rate rate, const Identity& identity)
   {
+    ++start_epoch_;
     params_.rate = rate;
     params_.frequency_hz = ChannelHz(kControlChannel);
     params_.crc_seed = identity.crc_seed;
@@ -63,6 +64,7 @@ class RadioPort
   /// channel; true on success.
   bool Restart()
   {
+    ++start_epoch_;
     params_.frequency_hz = ChannelHz(channel_);
     return radio_.Start(params_) == LibXR::ErrorCode::OK;
   }
@@ -83,6 +85,7 @@ class RadioPort
       return false;
     }
     channel_ = channel;
+    ++start_epoch_;
     return true;
   }
 
@@ -295,6 +298,7 @@ class RadioPort
   /// 按设置在用无线 / The radio is in use according to the settings.
   bool Running() const { return running_; }
   void SetRunning(bool running) { running_ = running; }
+  uint32_t StartEpoch() const { return start_epoch_; }
   /// 配对占用着射频 / Pairing holds the radio.
   bool Pairing() const { return pairing_; }
   void SetPairing(bool pairing) { pairing_ = pairing; }
@@ -328,6 +332,7 @@ class RadioPort
   uint8_t channel_ = kControlChannel;  // 射频现在所在的信道 / the channel the radio is on
   uint8_t host_sequence_ = 0;
   uint8_t cmd_sequence_ = 0;
+  uint32_t start_epoch_ = 0U;
   bool running_ = false;
   bool pairing_ = false;
   ExtraRxFn extra_rx_ = nullptr;

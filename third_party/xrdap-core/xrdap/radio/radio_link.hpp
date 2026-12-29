@@ -850,6 +850,8 @@ class RadioLink
     {
       return ReplyHub(resp, HubStatus::kRadioError, slot, nullptr, 0U, cap, out);
     }
+    remote_len = ClampDapInfoPacketSizeResponse(req + kHubRequestOverhead, req_len,
+                                                resp + kHubReplyOverhead, remote_len);
     return ReplyHub(resp, HubStatus::kOk, slot, resp + kHubReplyOverhead, remote_len, cap,
                     out);
   }

@@ -185,7 +185,9 @@ impl<T: Transport> HubClient<T> {
             .transport
             .recv(self.timeout)
             .map_err(|error| HubError::Transport(error.to_string()))?;
-        parse_hub_response(&response, slot)
+        let mut reply = parse_hub_response(&response, slot)?;
+        clamp_dap_info_packet_size(dap, &mut reply);
+        Ok(reply)
     }
 
     /// 通过 Hub 的独立槽位会话访问接收端目标 UART。
@@ -283,6 +285,27 @@ pub fn parse_hub_response(response: &[u8], expected_slot: u8) -> Result<Vec<u8>,
     Ok(response[HUB_OVERHEAD..].to_vec())
 }
 
+/// 将发送端返回的 DAP_Info(0xFF) 包长钳制到 0x87 Hub 可承载的 DAP 数据上限。
+/// 这样即使发送端固件尚未升级，网关也能阻止 OpenOCD 发送 1020+ 字节的 DAP 包。
+fn clamp_dap_info_packet_size(request: &[u8], response: &mut [u8]) {
+    if request.len() < 2
+        || request[0] != 0x00
+        || request[1] != 0xFF
+        || response.len() < 4
+        || response[0] != 0x00
+        || response[1] != 0x02
+    {
+        return;
+    }
+    let advertised = u16::from_le_bytes([response[2], response[3]]);
+    if advertised <= HUB_MAX_DAP_PACKET as u16 {
+        return;
+    }
+    let clamped = (HUB_MAX_DAP_PACKET as u16).to_le_bytes();
+    response[2] = clamped[0];
+    response[3] = clamped[1];
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,5 +321,16 @@ mod tests {
             parse_hub_response(&radio_error, 2),
             Err(HubError::Radio(_))
         ));
+    }
+
+    #[test]
+    fn dap_info_packet_size_is_clamped_to_hub_payload() {
+        let mut response = [0x00, 0x02, 0x00, 0x04];
+        clamp_dap_info_packet_size(&[0x00, 0xFF], &mut response);
+        assert_eq!(response, [0x00, 0x02, 0xFB, 0x03]);
+
+        let mut small = [0x00, 0x02, 0x00, 0x02];
+        clamp_dap_info_packet_size(&[0x00, 0xFF], &mut small);
+        assert_eq!(small, [0x00, 0x02, 0x00, 0x02]);
     }
 }

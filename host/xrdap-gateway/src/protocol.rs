@@ -70,12 +70,12 @@ pub fn write_frame<W: Write>(writer: &mut W, kind: FrameType, payload: &[u8]) ->
             format!("KittyLink frame payload exceeds {MAX_FRAME_PAYLOAD} bytes"),
         ));
     }
-    let mut header = [0u8; 9];
-    header[0..4].copy_from_slice(&MAGIC);
-    header[4] = kind as u8;
-    header[5..9].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-    writer.write_all(&header)?;
-    writer.write_all(payload)?;
+    let mut frame = Vec::with_capacity(9 + payload.len());
+    frame.extend_from_slice(&MAGIC);
+    frame.push(kind as u8);
+    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(payload);
+    writer.write_all(&frame)?;
     writer.flush()
 }
 

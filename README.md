@@ -141,13 +141,13 @@ Get-FileHash host\bin\xrdap-gateway.exe -Algorithm SHA256
 三台电脑都需要安装带 KittyLink 适配的 EmberProbe 插件。当前发布包为：
 
 ```text
-KittyLink-EmberProbe-0.9.13-win32-x64.vsix
+KittyLink-EmberProbe-0.9.14-win32-x64.vsix
 ```
 
 在 VS Code 中安装：
 
 ```powershell
-code --install-extension KittyLink-EmberProbe-0.9.13-win32-x64.vsix
+code --install-extension KittyLink-EmberProbe-0.9.14-win32-x64.vsix
 ```
 
 也可以在 VS Code 扩展面板中使用“从 VSIX 安装”，然后重载窗口。

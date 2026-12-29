@@ -60,12 +60,16 @@ class HubHost
     if (!valid)
     {
       s = Slot{};
+      bound_slot_ = 0xFFU;
+      bound_epoch_ = 0U;
       return;
     }
     const bool changed = !s.configured || s.link_id != link_id ||
                          std::memcmp(s.peer_uid, peer_uid, kUidSize) != 0;
     if (changed)
     {
+      bound_slot_ = 0xFFU;
+      bound_epoch_ = 0U;
       const bool active = s.session.Active();
       s = Slot{};
       s.configured = true;
@@ -201,6 +205,8 @@ class HubHost
   /// RadioLink operation or entering pairing.
   void Reset()
   {
+    bound_slot_ = 0xFFU;
+    bound_epoch_ = 0U;
     for (uint8_t i = 0U; i < Slots; ++i)
     {
       if (slots_[i].configured)
@@ -235,6 +241,11 @@ class HubHost
   bool BindSlot(uint8_t slot)
   {
     Slot& s = slots_[slot];
+    if (bound_slot_ == slot && port_.Running() &&
+        port_.StartEpoch() == bound_epoch_)
+    {
+      return true;
+    }
     if (peer_mac_ != nullptr)
     {
       peer_mac_(peer_mac_ctx_, true, s.peer_uid);
@@ -243,6 +254,13 @@ class HubHost
     if (ok)
     {
       port_.SetRunning(true);
+      bound_slot_ = slot;
+      bound_epoch_ = port_.StartEpoch();
+    }
+    else
+    {
+      bound_slot_ = 0xFFU;
+      bound_epoch_ = 0U;
     }
     return ok;
   }
@@ -333,6 +351,8 @@ class HubHost
   PeerMacFn peer_mac_ = nullptr;
   void* peer_mac_ctx_ = nullptr;
   Slot slots_[Slots]{};
+  uint8_t bound_slot_ = 0xFFU;
+  uint32_t bound_epoch_ = 0U;
 };
 
 }  // namespace XrDap::Radio

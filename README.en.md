@@ -126,7 +126,7 @@ Do not flash `xrdap-horco-s3-wifi.bin` for KittyLink multi-slot use.
 Install the KittyLink-enabled EmberProbe VSIX on PCs A, B and C:
 
 ```powershell
-code --install-extension KittyLink-EmberProbe-0.9.13-win32-x64.vsix
+code --install-extension KittyLink-EmberProbe-0.9.14-win32-x64.vsix
 ```
 
 Reload VS Code after installation. Before connecting KittyLink, set EmberProbe's hardware
