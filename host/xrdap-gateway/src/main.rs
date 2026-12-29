@@ -12,7 +12,10 @@ use xrdap_gateway::hub::HubClient;
 use xrdap_gateway::server::{serve, SharedState};
 
 #[derive(Debug, Parser)]
-#[command(name = "xrdap-gateway", about = "KittyLink multi-client wireless debug gateway")]
+#[command(
+    name = "xrdap-gateway",
+    about = "KittyLink multi-client wireless debug gateway"
+)]
 struct Args {
     /// TCP address to listen on.
     #[arg(long, default_value = "0.0.0.0:8765")]
@@ -29,6 +32,10 @@ struct Args {
     /// Initial six-digit one-time pairing code.
     #[arg(long)]
     pair_code: Option<String>,
+
+    /// Reusable six-digit pairing code. Overrides the rotating one-time code.
+    #[arg(long)]
+    fixed_pair_code: Option<String>,
 
     /// Disable pairing/token authentication. Intended only for isolated lab networks.
     #[arg(long)]
@@ -55,8 +62,18 @@ fn main() {
 }
 
 fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(code) = &args.fixed_pair_code {
+        if code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err("--fixed-pair-code must contain exactly six digits".into());
+        }
+    }
     let state_path = args.state.or_else(AuthStore::default_state_path);
-    let mut auth = AuthStore::load(state_path, args.pair_code.as_deref(), args.no_auth)?;
+    let mut auth = AuthStore::load(
+        state_path,
+        args.pair_code.as_deref(),
+        args.no_auth,
+        args.fixed_pair_code.as_deref(),
+    )?;
     if args.revoke_all {
         auth.revoke_all()?;
         println!("KittyLink persistent tokens revoked");
@@ -83,10 +100,23 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     println!("KittyLink gateway listening on {endpoint}");
     if args.no_auth {
         println!("Authentication: disabled");
+    } else if args.fixed_pair_code.is_some() {
+        println!(
+            "Pairing code (fixed): {}",
+            shared
+                .auth
+                .lock()
+                .map_err(|_| "authentication table is poisoned")?
+                .pairing_code()
+        );
     } else {
         println!(
             "Pairing code (one use): {}",
-            shared.auth.lock().map_err(|_| "authentication table is poisoned")?.pairing_code()
+            shared
+                .auth
+                .lock()
+                .map_err(|_| "authentication table is poisoned")?
+                .pairing_code()
         );
     }
     if initial_slots.is_empty() {
@@ -97,7 +127,11 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             println!(
                 "  {}: {} [{}]",
                 slot.slot,
-                if slot.alias.is_empty() { "(no alias)" } else { &slot.alias },
+                if slot.alias.is_empty() {
+                    "(no alias)"
+                } else {
+                    &slot.alias
+                },
                 if slot.online { "online" } else { "offline" }
             );
         }

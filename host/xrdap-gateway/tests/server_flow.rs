@@ -206,7 +206,7 @@ fn authenticated_clients_hold_separate_slots_and_forward_interleaved_dap() {
     let fake = Arc::new(Mutex::new(FakeState::default()));
     let transport = FakeTransport::new(Arc::clone(&fake));
     let (core_tx, _core_thread) = spawn_core(transport, 2, Duration::from_secs(1));
-    let auth = AuthStore::load(None, Some("123456"), false).unwrap();
+    let auth = AuthStore::load(None, Some("123456"), false, None).unwrap();
     let shared = Arc::new(SharedState::new(auth, core_tx));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();

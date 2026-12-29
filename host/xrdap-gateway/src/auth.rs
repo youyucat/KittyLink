@@ -15,6 +15,7 @@ pub struct AuthStore {
     path: Option<PathBuf>,
     hashes: BTreeSet<String>,
     pairing_code: String,
+    fixed_pairing_code: Option<String>,
     pub allow_anonymous: bool,
 }
 
@@ -25,7 +26,12 @@ pub struct PairingOutcome {
 }
 
 impl AuthStore {
-    pub fn load(path: Option<PathBuf>, pairing_code: Option<&str>, allow_anonymous: bool) -> std::io::Result<Self> {
+    pub fn load(
+        path: Option<PathBuf>,
+        pairing_code: Option<&str>,
+        allow_anonymous: bool,
+        fixed_pairing_code: Option<&str>,
+    ) -> std::io::Result<Self> {
         let mut hashes = BTreeSet::new();
         if let Some(path) = &path {
             if path.exists() {
@@ -35,14 +41,19 @@ impl AuthStore {
                 hashes.extend(stored.token_hashes);
             }
         }
-        let pairing_code = pairing_code
+        let initial_pairing_code = pairing_code
             .filter(|value| value.len() == 6 && value.bytes().all(|b| b.is_ascii_digit()))
             .map(str::to_string)
             .unwrap_or_else(random_pairing_code);
+        let fixed_pairing_code = fixed_pairing_code
+            .filter(|value| value.len() == 6 && value.bytes().all(|b| b.is_ascii_digit()))
+            .map(str::to_string);
+        let pairing_code = fixed_pairing_code.clone().unwrap_or(initial_pairing_code);
         Ok(Self {
             path,
             hashes,
             pairing_code,
+            fixed_pairing_code,
             allow_anonymous,
         })
     }
@@ -68,11 +79,16 @@ impl AuthStore {
             let hash = sha256_hex(token.as_bytes());
             self.hashes.insert(hash.clone());
             self.persist().map_err(|_| "cannot save gateway token")?;
-            self.pairing_code = random_pairing_code();
+            let rotated_pairing_code = if self.fixed_pairing_code.is_some() {
+                None
+            } else {
+                self.pairing_code = random_pairing_code();
+                Some(self.pairing_code.clone())
+            };
             return Ok(PairingOutcome {
                 token,
                 paired: true,
-                rotated_pairing_code: Some(self.pairing_code.clone()),
+                rotated_pairing_code,
             });
         }
         if self.allow_anonymous {
@@ -154,7 +170,7 @@ mod tests {
 
     #[test]
     fn pairing_code_is_single_use_and_token_is_reusable() {
-        let mut auth = AuthStore::load(None, Some("123456"), false).unwrap();
+        let mut auth = AuthStore::load(None, Some("123456"), false, None).unwrap();
         let first = auth.authenticate("", "123456").unwrap();
         assert!(first.paired);
         assert_eq!(first.token.len(), 64);
@@ -163,5 +179,18 @@ mod tests {
         let second = auth.authenticate(&first.token, "").unwrap();
         assert!(!second.paired);
         assert_eq!(second.token, first.token);
+    }
+
+    #[test]
+    fn fixed_pairing_code_is_reusable() {
+        let mut auth = AuthStore::load(None, None, false, Some("654321")).unwrap();
+        let first = auth.authenticate("", "654321").unwrap();
+        assert!(first.paired);
+        assert!(first.rotated_pairing_code.is_none());
+        assert_eq!(auth.pairing_code(), "654321");
+        let second = auth.authenticate("", "654321").unwrap();
+        assert!(second.paired);
+        assert_ne!(second.token, first.token);
+        assert_eq!(auth.pairing_code(), "654321");
     }
 }
