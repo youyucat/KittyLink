@@ -4,7 +4,7 @@
 // XR-DAP 全系列共用的状态灯规则：由连接、设置和 DAP 活动算出每一刻的颜色和亮度。不碰
 // 硬件，驱动和引脚留在各平台：平台按自己的刷新节奏调用 Update()，再把 Frame 画到灯上。
 //   上电          彩虹扫过一次（0.8 秒）
-//   主色          红：有线（USB、串口）；蓝：无线（Wi-Fi、射频）；紫：都没连上
+//   主色          红：有线（USB、串口）；蓝：无线活动会话；绿：接收端已配对待用；紫：都没连上
 //   正在连接      紫色呼吸
 //   改设置        按住按键等正在改时紫色快闪；改好、即将重启时紫色常亮
 //   调试器已连接  主色与紫色来回，2 秒一次（DAP_HostStatus 的“已连接”）
@@ -17,8 +17,8 @@
 // drivers and pins stay in each platform, which calls Update() at its own refresh rate
 // and draws the Frame on its LEDs.
 //   power-up             one rainbow sweep (0.8 s)
-//   main colour          red: wired (USB, serial); blue: wireless (Wi-Fi, radio);
-//                        purple: neither
+//   main colour          red: wired (USB, serial); blue: active wireless session;
+//                        green: paired receiver ready; purple: neither
 //   joining              purple breathing
 //   changing a setting   fast purple blink while it is being changed (e.g. a button
 //                        held); solid purple once applied, before a restart
@@ -48,6 +48,8 @@ struct Rgb
 inline constexpr Rgb kRed{255, 0, 0};
 /// 无线 / Wireless.
 inline constexpr Rgb kBlue{0, 0, 255};
+/// 已完成配对、等待调试会话 / Paired and ready for a debug session.
+inline constexpr Rgb kGreen{0, 220, 65};
 /// 没有连接或改设置 / No link, or a setting being changed.
 inline constexpr Rgb kPurple{160, 0, 255};
 
@@ -60,6 +62,7 @@ enum class Link : uint8_t
              ///< serial commands.
   WIRELESS,  ///< 无线：网络客户端、Wi-Fi 或射频会话 / Wireless: a network client, Wi-Fi
              ///< or a radio session.
+  PAIRED,    ///< 接收端已配对但当前没有调试会话 / Receiver paired with no active session.
 };
 
 /// 设置状态 / Setting state.

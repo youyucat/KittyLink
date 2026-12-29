@@ -103,6 +103,9 @@ Frame StatusLight::Update(Link link, Setting setting, const DapActivity::State& 
     case Link::WIRELESS:
       color = kBlue;
       break;
+    case Link::PAIRED:
+      color = kGreen;
+      break;
     case Link::JOINING:
       rest = kRestLevel * Triangle(t, kJoiningPeriodMs, kJoiningLow) / 1000U;
       break;

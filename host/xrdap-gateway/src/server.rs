@@ -8,11 +8,12 @@ use std::thread;
 use std::time::Duration;
 
 use crate::auth::AuthStore;
-use crate::core::{close_job, forward_job, slots_job, Job};
+use crate::core::{close_job, forward_job, manage_job, slots_job, Job};
+use crate::hub::RadioManage;
 use crate::protocol::{
-    json_frame, read_frame, write_frame, Frame, FrameType, HelloRequest, HelloResponse, LeaseRequest,
-    LeaseResponse, PingResponse, ReleaseRequest, ReleaseResponse, SlotInfo, SlotsResponse,
-    PROTOCOL_VERSION,
+    json_frame, read_frame, write_frame, Frame, FrameType, HelloRequest, HelloResponse,
+    LeaseRequest, LeaseResponse, ManageRequest, ManageResponse, PingResponse, ReleaseRequest,
+    ReleaseResponse, SlotInfo, SlotsResponse, PROTOCOL_VERSION,
 };
 
 pub struct SharedState {
@@ -104,6 +105,47 @@ impl SharedState {
             None => Err(format!("slot {slot} is not leased")),
         }
     }
+
+    fn manage(&self, request: ManageRequest) -> Result<(), String> {
+        let action = request.action.trim();
+        let slot = request
+            .slot
+            .ok_or_else(|| "manage request has no slot".to_string())?;
+        if slot >= 8 {
+            return Err(format!("slot {slot} is outside 0..7"));
+        }
+        if matches!(action, "pair" | "clear") {
+            let leases = self
+                .leases
+                .lock()
+                .map_err(|_| "lease table is poisoned".to_string())?;
+            if leases.contains_key(&slot) {
+                return Err(format!("slot {slot} is busy; release it first"));
+            }
+        }
+        let alias = request.alias.trim().to_string();
+        if action == "alias" {
+            if alias.as_bytes().contains(&0) {
+                return Err("alias cannot contain NUL bytes".into());
+            }
+            if alias.as_bytes().len() > 16 {
+                return Err("alias is longer than 16 bytes".into());
+            }
+        }
+        let command = match action {
+            "pair" => RadioManage::Pair(slot),
+            "alias" => RadioManage::SetAlias { slot, alias },
+            "clear" => RadioManage::Clear(slot),
+            _ => return Err(format!("unsupported manage action '{action}'")),
+        };
+        let (job, receiver) = manage_job(command);
+        self.core_tx
+            .send(job)
+            .map_err(|_| "gateway worker is not running".to_string())?;
+        receiver
+            .recv_timeout(Duration::from_secs(12))
+            .map_err(|_| "manage operation timed out".to_string())?
+    }
 }
 
 pub fn serve(
@@ -159,7 +201,9 @@ fn handle_client(mut stream: TcpStream, shared: &SharedState) -> io::Result<()> 
             match authenticate(&frame, shared) {
                 Ok(response) => {
                     authenticated = true;
-                    client_id = response.client_id.unwrap_or_else(|| shared.next_client_id());
+                    client_id = response
+                        .client_id
+                        .unwrap_or_else(|| shared.next_client_id());
                     write_json(&mut stream, FrameType::HelloResponse, &response)?;
                 }
                 Err(message) => send_hello_error(&mut stream, &message)?,
@@ -202,6 +246,21 @@ fn handle_client(mut stream: TcpStream, shared: &SharedState) -> io::Result<()> 
                     },
                 };
                 write_json(&mut stream, FrameType::SlotsResponse, &response)?;
+            }
+            FrameType::Manage => {
+                let request: ManageRequest = serde_json::from_slice(&frame.payload)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                let response = match shared.manage(request) {
+                    Ok(()) => ManageResponse {
+                        ok: true,
+                        error: None,
+                    },
+                    Err(error) => ManageResponse {
+                        ok: false,
+                        error: Some(error),
+                    },
+                };
+                write_json(&mut stream, FrameType::ManageResponse, &response)?;
             }
             FrameType::Lease => {
                 let request: LeaseRequest = serde_json::from_slice(&frame.payload)
@@ -253,7 +312,8 @@ fn handle_client(mut stream: TcpStream, shared: &SharedState) -> io::Result<()> 
             | FrameType::ReleaseResponse
             | FrameType::SlotsResponse
             | FrameType::DapResponse
-            | FrameType::PingResponse => {
+            | FrameType::PingResponse
+            | FrameType::ManageResponse => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "client sent a response frame",

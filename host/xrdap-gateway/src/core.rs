@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use xrdap::raw::transport::Transport;
 
-use crate::hub::HubClient;
+use crate::hub::{HubClient, RadioManage};
 use crate::protocol::SlotInfo;
 use crate::scheduler::{classify_dap, FairQueue};
 
@@ -23,6 +23,10 @@ pub enum Job {
         slot: u8,
         reply: Reply<()>,
     },
+    Manage {
+        command: RadioManage,
+        reply: Reply<()>,
+    },
 }
 
 pub fn forward_job(slot: u8, dap: Vec<u8>) -> (Job, Receiver<JobResult<Vec<u8>>>) {
@@ -38,6 +42,11 @@ pub fn slots_job() -> (Job, Receiver<JobResult<Vec<SlotInfo>>>) {
 pub fn close_job(slot: u8) -> (Job, Receiver<JobResult<()>>) {
     let (reply, receiver) = mpsc::channel();
     (Job::Close { slot, reply }, receiver)
+}
+
+pub fn manage_job(command: RadioManage) -> (Job, Receiver<JobResult<()>>) {
+    let (reply, receiver) = mpsc::channel();
+    (Job::Manage { command, reply }, receiver)
 }
 
 pub fn run_core<T: Transport>(
@@ -74,6 +83,9 @@ pub fn run_core<T: Transport>(
             Job::Close { slot, reply } => {
                 let _ = reply.send(hub.close(slot).map_err(|error| error.to_string()));
             }
+            Job::Manage { command, reply } => {
+                let _ = reply.send(hub.manage(command).map_err(|error| error.to_string()));
+            }
         }
     }
 }
@@ -81,7 +93,9 @@ pub fn run_core<T: Transport>(
 fn enqueue(queue: &mut FairQueue<Job>, job: Job) {
     let class = match &job {
         Job::Forward { dap, .. } => classify_dap(dap),
-        Job::Slots(_) | Job::Close { .. } => crate::scheduler::TrafficClass::Interactive,
+        Job::Slots(_) | Job::Close { .. } | Job::Manage { .. } => {
+            crate::scheduler::TrafficClass::Interactive
+        }
     };
     queue.push(class, job);
 }

@@ -63,3 +63,13 @@ TEST(LitOnOffIsDarkInTheBlinkOffPhaseOfAChangingSetting)
   CHECK(lit);
   CHECK(dark);
 }
+
+TEST(PairedReceiverUsesGreenReadyColor)
+{
+  StatusLight rule(0U);
+  const DapActivity::State idle{0U, false, false, false};
+  const Frame frame = rule.Update(Link::PAIRED, Setting::NONE, idle, 1000U);
+  CHECK_EQ(frame.color.r, kGreen.r);
+  CHECK_EQ(frame.color.g, kGreen.g);
+  CHECK_EQ(frame.color.b, kGreen.b);
+}

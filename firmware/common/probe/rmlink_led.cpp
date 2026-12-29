@@ -316,10 +316,10 @@ void RmlinkLedEngine::RenderRemoteWave(const RmlinkLedInput& in, uint32_t now_ms
 {
   const uint32_t t = now_ms - start_ms_;
   const bool paired = in.effective_valid || (in.valid_mask != 0U);
-  Light::Rgb base = in.remote_active ? kEmerald : (paired ? kSoftLavender : kWarmAmber);
-  uint32_t period = in.remote_active ? 1300U : (paired ? 2600U : 2200U);
-  uint32_t low = in.remote_active ? 380U : 180U;
-  uint32_t high = in.remote_active ? 900U : 680U;
+  Light::Rgb base = paired ? kEmerald : kWarmAmber;
+  uint32_t period = in.remote_active ? 1300U : (paired ? 2400U : 2200U);
+  uint32_t low = in.remote_active ? 380U : (paired ? 300U : 180U);
+  uint32_t high = in.remote_active ? 900U : (paired ? 850U : 680U);
 
   Light::Rgb hold_color{};
   uint32_t hold_lvl = 0U;

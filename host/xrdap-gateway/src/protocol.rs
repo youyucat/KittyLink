@@ -15,12 +15,14 @@ pub enum FrameType {
     Slots = 0x04,
     Dap = 0x05,
     Ping = 0x06,
+    Manage = 0x07,
     HelloResponse = 0x81,
     LeaseResponse = 0x82,
     ReleaseResponse = 0x83,
     SlotsResponse = 0x84,
     DapResponse = 0x85,
     PingResponse = 0x86,
+    ManageResponse = 0x87,
 }
 
 impl FrameType {
@@ -32,12 +34,14 @@ impl FrameType {
             0x04 => Ok(Self::Slots),
             0x05 => Ok(Self::Dap),
             0x06 => Ok(Self::Ping),
+            0x07 => Ok(Self::Manage),
             0x81 => Ok(Self::HelloResponse),
             0x82 => Ok(Self::LeaseResponse),
             0x83 => Ok(Self::ReleaseResponse),
             0x84 => Ok(Self::SlotsResponse),
             0x85 => Ok(Self::DapResponse),
             0x86 => Ok(Self::PingResponse),
+            0x87 => Ok(Self::ManageResponse),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unknown KittyLink frame type 0x{value:02X}"),
@@ -172,6 +176,22 @@ pub struct SlotsResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManageRequest {
+    pub action: String,
+    #[serde(default)]
+    pub slot: Option<u8>,
+    #[serde(default)]
+    pub alias: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManageResponse {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PingResponse {
     pub ok: bool,
     pub version: u8,
@@ -209,6 +229,9 @@ mod tests {
             token: String::new(),
         };
         let bytes = json_frame(&request).unwrap();
-        assert_eq!(serde_json::from_slice::<HelloRequest>(&bytes).unwrap(), request);
+        assert_eq!(
+            serde_json::from_slice::<HelloRequest>(&bytes).unwrap(),
+            request
+        );
     }
 }

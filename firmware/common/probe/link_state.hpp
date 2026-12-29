@@ -40,6 +40,8 @@ struct LinkInputs
   bool restart_pending;
   /// 按键正被按住 / The button is being held.
   bool button_held;
+  /// 接收端已完成发送端配对 / Receiver paired with its transmitter.
+  bool paired;
 };
 
 /// @brief 连接状态 / Link state.
@@ -54,6 +56,10 @@ inline Light::Link ClassifyLink(const LinkInputs& in, bool dap_wired)
   if (dap_wired || in.usb_configured)
   {
     return Light::Link::WIRED;
+  }
+  if (in.paired)
+  {
+    return Light::Link::PAIRED;
   }
   if (in.wifi == WifiLink::UP)
   {

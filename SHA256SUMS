@@ -1,3 +1,3 @@
-8fadcb1ce228a37f22892d0f48207b5d49673fd331438c8004d4f2fe2c0614b4  firmware/bin/xrdap-horco-s3-radio.bin
-9c7422a2c7a6cfd454626576d8aef1630514cc53abd69eb5bf2122f1c1f8f0aa  firmware/bin/xrdap-horco-s3-wifi.bin
-4bdd94abc9d415082b6461506dbadeecfbd6d04c4c3dcf471bf4c3c3b23116ae  host/bin/xrdap-gateway.exe
+1a6d2ec98fd8c97de614f37c3371ac11a294b481d18834721f2568099c294296  firmware/bin/xrdap-horco-s3-radio.bin
+a1f2e35335d87d114ec9861f8244c54043a30494fbfc29c1714afd85eabab271  firmware/bin/xrdap-horco-s3-wifi.bin
+9de5f8d0b161e3b7310a9725e007442870d6e79ef5e3227bf7822abd655661db  host/bin/xrdap-gateway.exe

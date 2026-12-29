@@ -2,8 +2,10 @@ use std::fmt;
 use std::time::Duration;
 
 use xrdap::raw::control::{
-    parse_radio_peer_slot, parse_radio_peer_summary, radio_peer_slot_request,
-    radio_peers_summary_request, OP_RADIO_PEERS,
+    parse_radio_peer_slot, parse_radio_peer_summary, parse_radio_simple_ack,
+    radio_clear_slot_request, radio_pair_request, radio_peer_slot_request,
+    radio_peers_summary_request, radio_scan_peers_request, radio_set_alias_request,
+    OP_RADIO_CLEAR_SLOT, OP_RADIO_PAIR, OP_RADIO_PEERS, OP_RADIO_SCAN_PEERS, OP_RADIO_SET_ALIAS,
 };
 use xrdap::raw::transport::Transport;
 
@@ -22,6 +24,13 @@ pub enum HubError {
     Protocol(String),
     Radio(String),
     Unsupported(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RadioManage {
+    Pair(u8),
+    SetAlias { slot: u8, alias: String },
+    Clear(u8),
 }
 
 impl fmt::Display for HubError {
@@ -48,20 +57,35 @@ impl<T: Transport> HubClient<T> {
     }
 
     pub fn list_slots(&mut self) -> Result<Vec<SlotInfo>, HubError> {
-        let request = radio_peers_summary_request();
-        let raw = self
+        let scan_request = radio_scan_peers_request(None);
+        let scanned = match self
             .transport
-            .control(&request)
+            .control(&scan_request)
             .map_err(|error| HubError::Transport(error.to_string()))?
-            .ok_or_else(|| HubError::Unsupported("probe has no control port".into()))?;
-        let summary =
-            parse_radio_peer_summary(OP_RADIO_PEERS, &raw).map_err(|e| HubError::Protocol(e.to_string()))?;
+        {
+            Some(raw) => parse_radio_peer_summary(OP_RADIO_SCAN_PEERS, &raw).ok(),
+            None => None,
+        };
+        let summary = match scanned {
+            Some(summary) => summary,
+            None => {
+                let request = radio_peers_summary_request();
+                let raw = self
+                    .transport
+                    .control(&request)
+                    .map_err(|error| HubError::Transport(error.to_string()))?
+                    .ok_or_else(|| HubError::Unsupported("probe has no control port".into()))?;
+                parse_radio_peer_summary(OP_RADIO_PEERS, &raw)
+                    .map_err(|error| HubError::Protocol(error.to_string()))?
+            }
+        };
         let mut slots = Vec::new();
         for slot in 0..summary.slot_count {
             if summary.valid_mask & (1 << slot) == 0 {
                 continue;
             }
-            let request = radio_peer_slot_request(slot).map_err(|e| HubError::Protocol(e.to_string()))?;
+            let request =
+                radio_peer_slot_request(slot).map_err(|e| HubError::Protocol(e.to_string()))?;
             let raw = self
                 .transport
                 .control(&request)
@@ -90,9 +114,7 @@ impl<T: Transport> HubClient<T> {
             .recv(self.timeout)
             .map_err(|error| HubError::Transport(error.to_string()))?;
         if response.len() < 7 || response[0] != 0x80 || response[1] != 0 {
-            return Err(HubError::Protocol(
-                "vendor capability query failed".into(),
-            ));
+            return Err(HubError::Protocol("vendor capability query failed".into()));
         }
         let features = u32::from_le_bytes(response[3..7].try_into().expect("feature bytes"));
         if features & HUB_FEATURE == 0 {
@@ -138,6 +160,43 @@ impl<T: Transport> HubClient<T> {
         parse_hub_response(&response, slot).map(|_| ())
     }
 
+    pub fn manage(&mut self, command: RadioManage) -> Result<(), HubError> {
+        let (request, op) = match command {
+            RadioManage::Pair(slot) => {
+                if slot >= 8 {
+                    return Err(HubError::Protocol(format!("slot {slot} is outside 0..7")));
+                }
+                (
+                    radio_pair_request(Some(slot))
+                        .map_err(|error| HubError::Protocol(error.to_string()))?,
+                    OP_RADIO_PAIR,
+                )
+            }
+            RadioManage::SetAlias { slot, alias } => {
+                if slot >= 8 {
+                    return Err(HubError::Protocol(format!("slot {slot} is outside 0..7")));
+                }
+                (
+                    radio_set_alias_request(slot, &alias)
+                        .map_err(|error| HubError::Protocol(error.to_string()))?,
+                    OP_RADIO_SET_ALIAS,
+                )
+            }
+            RadioManage::Clear(slot) => {
+                if slot >= 8 {
+                    return Err(HubError::Protocol(format!("slot {slot} is outside 0..7")));
+                }
+                (radio_clear_slot_request(Some(slot)), OP_RADIO_CLEAR_SLOT)
+            }
+        };
+        let response = self
+            .transport
+            .control(&request)
+            .map_err(|error| HubError::Transport(error.to_string()))?
+            .ok_or_else(|| HubError::Unsupported("probe has no control port".into()))?;
+        parse_radio_simple_ack(op, &response).map_err(|error| HubError::Protocol(error.to_string()))
+    }
+
     pub fn into_inner(self) -> T {
         self.transport
     }
@@ -156,7 +215,9 @@ pub fn parse_hub_response(response: &[u8], expected_slot: u8) -> Result<Vec<u8>,
     let status = response[1];
     let len = u16::from_le_bytes([response[3], response[4]]) as usize;
     if response.len() != HUB_OVERHEAD + len {
-        return Err(HubError::Protocol("Hub reply length does not match frame".into()));
+        return Err(HubError::Protocol(
+            "Hub reply length does not match frame".into(),
+        ));
     }
     if status != 0 {
         let text = match status {

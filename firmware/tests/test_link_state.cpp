@@ -40,6 +40,15 @@ TEST(link_network_client_wins_over_wired)
   CHECK(XrDap::ClassifyLink(in, true) == Link::WIRELESS);
 }
 
+TEST(link_paired_receiver_is_ready_green)
+{
+  LinkInputs in = Inputs();
+  in.paired = true;
+  CHECK(XrDap::ClassifyLink(in, false) == Link::PAIRED);
+  in.net_client = true;
+  CHECK(XrDap::ClassifyLink(in, false) == Link::WIRELESS);
+}
+
 TEST(link_wired_wins_over_wifi_only)
 {
   LinkInputs in = Inputs();

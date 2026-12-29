@@ -21,6 +21,8 @@ KittyLink 是一套基于 Horco DAP_HS ESP32-S3 的“一主多从”USB / 局�
 - ESP-IDF 5.5.6 下的 Horco Radio 与 Wi-Fi 两个互斥备用镜像。
 - `0x87` 多槽 Hub 转发命令：每个槽位保留独立的 `HostSession`、SWD 时钟和远端 DAP 状态。
 - 无线 8 槽配对、别名、在线扫描、接收端按键配对与清除。
+- 接收端配对完成后显示绿色就绪呼吸灯；每次槽位查询先用 `0x25` 无损扫描刷新在线状态，
+  拔掉接收端后不会继续显示旧的在线状态和 RSSI。
 - `xrdap-gateway`：独占发送端 USB，提供 TCP 二进制转发、一次性配对码、持久令牌、
   每槽独占租约、交互优先/批量防饿死调度。
 - EmberProbe 适配：连接网关后在电脑 B、C 本地启动 CMSIS-DAP TCP 桥，现有 OpenOCD、
@@ -71,6 +73,14 @@ KittyLink 是一套基于 Horco DAP_HS ESP32-S3 的“一主多从”USB / 局�
 接收端配对：接收端只需接目标板或独立供电，不需要接电脑 USB。未配置时短按目标接收端的
 K-B（GPIO21）后松手，LED 快闪表示参与本次配对；已配置时按住 3 秒再松手重新配对，
 按住 6 秒清除本机接收端身份。K-A / GPIO0 保留给 ESP32-S3 下载模式。
+
+也可以在电脑 A 的 EmberProbe 中直接执行 `KittyLink: 添加接收端`：选择 A、B、C 对应的
+槽位或下一个空槽，发送端会自动进入指定槽位的配对状态，随后在 10 秒内短按目标接收端的
+K-B 即可。`KittyLink: 重命名接收端` 可设置 A/B/C 等别名，`KittyLink: 清除接收端配对`
+可删除发送端保存的槽位记录。
+
+EmberProbe 侧栏提供独立的“调试器配置”和 KittyLink 操作卡片；后者集中提供网关启停、
+接收端添加/重命名/清除、连接/断开和实时状态。
 
 电脑 B、C 在已安装 KittyLink 适配的 EmberProbe 中执行：
 

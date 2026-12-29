@@ -176,6 +176,10 @@ TEST(rmlink_led_symmetric_hold_warning_and_clear_feedback)
   const Rgb amb = max_col(px);
   CHECK(PixelSum(amb) > 0U && amb.r >= amb.g && amb.r > amb.b);
   rem.effective_valid = true;
+  rem.remote_active = false;
+  rem_eng.Update(rem, 1550U, px);
+  const Rgb ready = max_col(px);
+  CHECK(PixelSum(ready) > 0U && ready.g > ready.r && ready.g > ready.b);
   rem.remote_active = true;
   rem_eng.Update(rem, 1600U, px);
   const Rgb grn = max_col(px);

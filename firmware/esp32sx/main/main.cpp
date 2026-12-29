@@ -876,11 +876,23 @@ extern "C" void app_main(void)
         const bool radio_on =
             radio_link.RemoteActive() || radio_link.CurrentRole() == Radio::Role::HOST;
         const bool radio_pairing = radio_link.Pairing() == Radio::PairState::RUNNING;
+        static S3RadioLink::StatusSnapshot panel_last_snap{};
+        S3RadioLink::StatusSnapshot snap{};
+        if (radio_link.TryReadStatusSnapshot(snap))
+        {
+          panel_last_snap = snap;
+        }
+        else
+        {
+          snap = panel_last_snap;
+        }
+        const bool receiver_paired = snap.pure_remote_mode && snap.effective_valid;
         return LinkInputs{radio_on, dap.IsInited(), WifiLink::OFF, RestartPending(),
-                          (button != nullptr && button->Held()) || radio_pairing};
+                          (button != nullptr && button->Held()) || radio_pairing,
+                          receiver_paired};
 #else
         return LinkInputs{net_client.load(), dap.IsInited(), WifiStaGetLink(),
-                          RestartPending(), button != nullptr && button->Held()};
+                          RestartPending(), button != nullptr && button->Held(), false};
 #endif
       },
       nullptr);
