@@ -1,3 +1,3 @@
-b67fbec13dd3dcd05ed0b8d044afba72152d68fd6339e536fb18e5f60395f19a  firmware/bin/kittylink-horco-s3-radio.bin
-1cc92adcdff3f1724042a1f21a4a5c886abfd8925c5cf25712c9cecd8c5d575d  firmware/bin/kittylink-horco-s3-wifi.bin
-8bb10c997e6cf5e095d0513ceeb26edbf03150fe79d1e282538d4978f14e4298  host/bin/kittylink-gateway.exe
+5cb719b51793ed8800a681188fb3e8d29453118da9a690194f0efc0b299a3cbd  firmware/bin/kittylink-horco-s3-radio.bin
+1c7e0629645ac0b213476a571a20bd844b0eb1299ac89a3a42d4dea4af1a8b44  firmware/bin/kittylink-horco-s3-wifi.bin
+742f4a2bf8d38069ca07914f4ce79213a88592d15e29626f6b4245dba2ab42e4  host/bin/kittylink-gateway.exe

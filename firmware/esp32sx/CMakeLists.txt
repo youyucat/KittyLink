@@ -22,5 +22,5 @@ idf_build_set_property(DEPENDENCIES_LOCK "${CMAKE_CURRENT_LIST_DIR}/dependencies
 # 把所有寄存器分配放在同一个区域里，SWD 热路径的代码更紧凑 / Allocate registers in one
 # region, which makes the SWD hot path more compact.
 idf_build_set_property(COMPILE_OPTIONS "-fira-region=one" APPEND)
-set(PROJECT_VER "0.7.0")
+set(PROJECT_VER "0.1.0")
 project(kittylink_esp32sx)

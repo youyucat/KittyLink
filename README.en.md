@@ -1,5 +1,7 @@
 # KittyLink
 
+> Current release: `v0.1.0`
+
 KittyLink is a one-to-many wireless debug gateway for the **Horco DAP_HS ESP32-S3**:
 
 - PC A connects one **transmitter** probe over USB.
@@ -146,7 +148,7 @@ Do not flash `kittylink-horco-s3-wifi.bin` for KittyLink multi-slot use.
 Install the KittyLink-enabled EmberProbe VSIX on PCs A, B and C:
 
 ```powershell
-code --install-extension KittyLink-EmberProbe-0.9.17-win32-x64.vsix
+code --install-extension KittyLink-EmberProbe-0.9.18-win32-x64.vsix
 ```
 
 Reload VS Code after installation. Before connecting KittyLink, set EmberProbe's hardware

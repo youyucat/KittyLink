@@ -252,7 +252,7 @@ python -m esptool --chip esp32s3 -p COM5 -b 460800 `
 “MCU 配置 → 硬件后端”选择 **OpenOCD**。
 
 ```powershell
-code --install-extension KittyLink-EmberProbe-0.9.17-win32-x64.vsix
+code --install-extension KittyLink-EmberProbe-0.9.18-win32-x64.vsix
 ```
 
 ### 3. 配置电脑 A 的发送端网关

@@ -1,5 +1,7 @@
 # KittyLink
 
+> 当前发布版本：`v0.1.0`
+
 KittyLink 是一套基于 **Horco DAP_HS ESP32-S3** 的一主多从无线调试方案：
 
 - 电脑 A 用 USB 连接一块**发送端**探针。
@@ -160,13 +162,13 @@ Get-FileHash host\bin\kittylink-gateway.exe -Algorithm SHA256
 三台电脑都需要安装带 KittyLink 适配的 EmberProbe 插件。当前发布包为：
 
 ```text
-KittyLink-EmberProbe-0.9.17-win32-x64.vsix
+KittyLink-EmberProbe-0.9.18-win32-x64.vsix
 ```
 
 在 VS Code 中安装：
 
 ```powershell
-code --install-extension KittyLink-EmberProbe-0.9.17-win32-x64.vsix
+code --install-extension KittyLink-EmberProbe-0.9.18-win32-x64.vsix
 ```
 
 也可以在 VS Code 扩展面板中使用“从 VSIX 安装”，然后重载窗口。
