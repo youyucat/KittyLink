@@ -111,6 +111,8 @@ pub struct SlotInfo {
     pub slot: u8,
     pub valid: bool,
     pub online: bool,
+    #[serde(default)]
+    pub scan_verified: bool,
     pub alias: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rssi: Option<i8>,

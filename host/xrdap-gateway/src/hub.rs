@@ -57,32 +57,48 @@ impl<T: Transport> HubClient<T> {
     }
 
     pub fn list_slots(&mut self) -> Result<Vec<SlotInfo>, HubError> {
-        let scan_request = radio_scan_peers_request(None);
-        let scanned = match self
+        let summary_request = radio_peers_summary_request();
+        let raw = self
             .transport
-            .control(&scan_request)
+            .control(&summary_request)
             .map_err(|error| HubError::Transport(error.to_string()))?
-        {
-            Some(raw) => parse_radio_peer_summary(OP_RADIO_SCAN_PEERS, &raw).ok(),
-            None => None,
-        };
-        let summary = match scanned {
-            Some(summary) => summary,
-            None => {
-                let request = radio_peers_summary_request();
-                let raw = self
-                    .transport
-                    .control(&request)
-                    .map_err(|error| HubError::Transport(error.to_string()))?
-                    .ok_or_else(|| HubError::Unsupported("probe has no control port".into()))?;
-                parse_radio_peer_summary(OP_RADIO_PEERS, &raw)
-                    .map_err(|error| HubError::Protocol(error.to_string()))?
-            }
-        };
+            .ok_or_else(|| HubError::Unsupported("probe has no control port".into()))?;
+        let summary = parse_radio_peer_summary(OP_RADIO_PEERS, &raw)
+            .map_err(|error| HubError::Protocol(error.to_string()))?;
+        let mut scan_available = true;
+        let mut scan_verified_mask = 0u8;
+        let mut online_mask = 0u8;
+        let mut rssi = [-128i8; 8];
         let mut slots = Vec::new();
         for slot in 0..summary.slot_count {
-            if summary.valid_mask & (1 << slot) == 0 {
+            let bit = 1u8 << slot;
+            if summary.valid_mask & bit == 0 {
                 continue;
+            }
+            if scan_available {
+                let scan_request = radio_scan_peers_request(Some(bit));
+                let scan_raw = self
+                    .transport
+                    .control(&scan_request)
+                    .map_err(|error| HubError::Transport(error.to_string()))?;
+                if let Some(scan_raw) = scan_raw {
+                    if let Ok(scan) = parse_radio_peer_summary(OP_RADIO_SCAN_PEERS, &scan_raw) {
+                        scan_verified_mask |= bit;
+                        if scan.online_mask & bit != 0 {
+                            online_mask |= bit;
+                            if let Some(value) =
+                                scan.rssi[usize::from(slot)].filter(|value| *value > -128)
+                            {
+                                rssi[usize::from(slot)] = value;
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    } else {
+                        scan_available = false;
+                    }
+                } else {
+                    scan_available = false;
+                }
             }
             let request =
                 radio_peer_slot_request(slot).map_err(|e| HubError::Protocol(e.to_string()))?;
@@ -93,13 +109,16 @@ impl<T: Transport> HubClient<T> {
                 .ok_or_else(|| HubError::Unsupported("probe has no control port".into()))?;
             let detail =
                 parse_radio_peer_slot(&raw).map_err(|e| HubError::Protocol(e.to_string()))?;
+            let scan_verified = scan_verified_mask & bit != 0;
+            let online = scan_verified && online_mask & bit != 0;
             slots.push(SlotInfo {
                 slot,
                 valid: detail.valid,
-                online: detail.online,
+                online,
+                scan_verified,
                 alias: detail.alias,
-                rssi: if detail.online {
-                    detail.rssi.filter(|rssi| *rssi > -128)
+                rssi: if online {
+                    Some(rssi[usize::from(slot)]).filter(|value| *value > -128)
                 } else {
                     None
                 },

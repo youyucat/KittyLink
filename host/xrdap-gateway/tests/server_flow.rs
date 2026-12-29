@@ -95,7 +95,7 @@ impl Transport for FakeTransport {
                 out.extend_from_slice(&[-128i8; 8].map(|value| value as u8));
                 out
             }
-            [OP_RADIO_SCAN_PEERS] => {
+            [OP_RADIO_SCAN_PEERS, _mask] => {
                 self.state.lock().unwrap().scan_queries += 1;
                 let mut out = vec![
                     OP_RADIO_SCAN_PEERS,
@@ -225,7 +225,7 @@ fn authenticated_clients_hold_separate_slots_and_forward_interleaved_dap() {
     assert!(paired
         .slots
         .iter()
-        .all(|slot| !slot.online && slot.rssi.is_none()));
+        .all(|slot| slot.scan_verified && !slot.online && slot.rssi.is_none()));
 
     let mut pc_c = TcpStream::connect(address).unwrap();
     let reused = hello(&mut pc_c, "", &token);
