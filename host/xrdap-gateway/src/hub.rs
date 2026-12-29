@@ -98,7 +98,11 @@ impl<T: Transport> HubClient<T> {
                 valid: detail.valid,
                 online: detail.online,
                 alias: detail.alias,
-                rssi: detail.rssi,
+                rssi: if detail.online {
+                    detail.rssi.filter(|rssi| *rssi > -128)
+                } else {
+                    None
+                },
                 busy: false,
             });
         }

@@ -222,7 +222,10 @@ fn authenticated_clients_hold_separate_slots_and_forward_interleaved_dap() {
     assert!(paired.ok);
     let token = paired.token.unwrap();
     assert_eq!(paired.slots.len(), 2);
-    assert!(paired.slots.iter().all(|slot| !slot.online));
+    assert!(paired
+        .slots
+        .iter()
+        .all(|slot| !slot.online && slot.rssi.is_none()));
 
     let mut pc_c = TcpStream::connect(address).unwrap();
     let reused = hello(&mut pc_c, "", &token);
