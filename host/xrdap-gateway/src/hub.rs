@@ -138,6 +138,7 @@ impl<T: Transport> HubClient<T> {
                     None
                 },
                 busy: false,
+                waiting_clients: 0,
             });
         }
         Ok(slots)

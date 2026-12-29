@@ -124,6 +124,8 @@ pub struct SlotInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rssi: Option<i8>,
     pub busy: bool,
+    #[serde(default)]
+    pub waiting_clients: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -153,6 +155,8 @@ pub struct HelloResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LeaseRequest {
     pub slot: u8,
+    #[serde(default)]
+    pub wait: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -161,6 +165,10 @@ pub struct LeaseResponse {
     pub slot: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default)]
+    pub waiting: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_position: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

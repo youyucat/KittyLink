@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -13,8 +13,8 @@ use crate::hub::{RadioManage, UART_COMMAND};
 use crate::protocol::{
     json_frame, read_frame, write_frame, Frame, FrameType, HelloRequest, HelloResponse,
     LeaseRequest, LeaseResponse, ManageRequest, ManageResponse, PingResponse, ReleaseRequest,
-    ReleaseResponse, SlotInfo, SlotsResponse, UART_STATUS_ERROR, UART_STATUS_OK, UART_STATUS_WAIT,
-    PROTOCOL_VERSION,
+    ReleaseResponse, SlotInfo, SlotsResponse, PROTOCOL_VERSION, UART_STATUS_ERROR, UART_STATUS_OK,
+    UART_STATUS_WAIT,
 };
 
 #[derive(Default)]
@@ -23,9 +23,72 @@ struct SlotActivity {
     last_dap: Option<Instant>,
 }
 
+#[derive(Default)]
+struct LeaseTable {
+    owners: HashMap<u8, u64>,
+    waiters: HashMap<u8, VecDeque<u64>>,
+    closing: HashSet<u8>,
+}
+
+impl LeaseTable {
+    fn existing_lease(&mut self, client_id: u64, slot: u8) -> Option<Result<LeaseOutcome, String>> {
+        if self.owners.get(&slot) == Some(&client_id) {
+            return Some(Ok(LeaseOutcome::Granted));
+        }
+        if let Some((&held_slot, _)) = self.owners.iter().find(|(_, owner)| **owner == client_id) {
+            if held_slot != slot {
+                return Some(Err(format!(
+                    "client already holds slot {held_slot}; release it first"
+                )));
+            }
+        }
+        let queued = self.waiters.iter().find_map(|(&queued_slot, queue)| {
+            queue
+                .iter()
+                .position(|&owner| owner == client_id)
+                .map(|index| (queued_slot, index))
+        });
+        let (queued_slot, index) = queued?;
+        if queued_slot != slot {
+            return Some(Err(format!(
+                "client is already waiting for slot {queued_slot}; cancel it first"
+            )));
+        }
+        if !self.owners.contains_key(&slot) && !self.closing.contains(&slot) && index == 0 {
+            let queue = self
+                .waiters
+                .get_mut(&slot)
+                .expect("queued client has a queue");
+            if queue.pop_front() != Some(client_id) {
+                return Some(Err("lease queue head changed unexpectedly".into()));
+            }
+            if queue.is_empty() {
+                self.waiters.remove(&slot);
+            }
+            self.owners.insert(slot, client_id);
+            return Some(Ok(LeaseOutcome::Granted));
+        }
+        Some(Ok(LeaseOutcome::Waiting {
+            position: (index + 1) as u32,
+        }))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeaseOutcome {
+    Granted,
+    Waiting { position: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReleaseOutcome {
+    Released,
+    Cancelled,
+}
+
 pub struct SharedState {
     pub auth: Mutex<AuthStore>,
-    leases: Mutex<HashMap<u8, u64>>,
+    leases: Mutex<LeaseTable>,
     activity: Mutex<HashMap<u8, SlotActivity>>,
     uart_supported: bool,
     core_tx: Sender<Job>,
@@ -37,7 +100,7 @@ impl SharedState {
     pub fn new(auth: AuthStore, core_tx: Sender<Job>, uart_supported: bool) -> Self {
         Self {
             auth: Mutex::new(auth),
-            leases: Mutex::new(HashMap::new()),
+            leases: Mutex::new(LeaseTable::default()),
             activity: Mutex::new(HashMap::new()),
             uart_supported,
             core_tx,
@@ -73,8 +136,7 @@ impl SharedState {
 
     fn handle_uart(&self, client_id: u64, lease_slot: Option<u8>, payload: &[u8]) -> Vec<u8> {
         let error = |message: &str| {
-            let mut reply =
-                Vec::with_capacity(3 + message.len());
+            let mut reply = Vec::with_capacity(3 + message.len());
             reply.extend_from_slice(&[UART_STATUS_ERROR, 0, 0]);
             reply.extend_from_slice(message.as_bytes());
             reply
@@ -140,58 +202,147 @@ impl SharedState {
             .lock()
             .map_err(|_| "lease table is poisoned".to_string())?;
         for slot in &mut slots {
-            slot.busy = leases.contains_key(&slot.slot);
+            slot.busy =
+                leases.owners.contains_key(&slot.slot) || leases.closing.contains(&slot.slot);
+            slot.waiting_clients = leases
+                .waiters
+                .get(&slot.slot)
+                .map_or(0, |queue| queue.len() as u32);
         }
         Ok(slots)
     }
 
-    fn lease(&self, client_id: u64, slot: u8) -> Result<(), String> {
+    fn lease(&self, client_id: u64, slot: u8, wait: bool) -> Result<LeaseOutcome, String> {
+        {
+            let mut table = self
+                .leases
+                .lock()
+                .map_err(|_| "lease table is poisoned".to_string())?;
+            if let Some(outcome) = table.existing_lease(client_id, slot) {
+                return outcome;
+            }
+        }
         let slots = self.query_slots()?;
         if !slots.iter().any(|entry| entry.slot == slot) {
             return Err(format!("slot {slot} is not configured on the transmitter"));
         }
-        let mut leases = self
+        let mut table = self
             .leases
             .lock()
             .map_err(|_| "lease table is poisoned".to_string())?;
-        if let Some((&held_slot, _)) = leases.iter().find(|(_, owner)| **owner == client_id) {
-            if held_slot != slot {
-                return Err(format!(
-                    "client already holds slot {held_slot}; release it first"
-                ));
+        if let Some(outcome) = table.existing_lease(client_id, slot) {
+            return outcome;
+        }
+
+        if let Some(owner) = table.owners.get(&slot) {
+            if !wait {
+                return Err(format!("slot {slot} is busy (client {owner})"));
             }
-            return Ok(());
+        } else if !table.closing.contains(&slot)
+            && !table
+                .waiters
+                .get(&slot)
+                .is_some_and(|queue| !queue.is_empty())
+        {
+            table.owners.insert(slot, client_id);
+            return Ok(LeaseOutcome::Granted);
+        } else if !wait {
+            return Err(format!("slot {slot} has queued clients"));
         }
-        if let Some(owner) = leases.get(&slot) {
-            return Err(format!("slot {slot} is busy (client {owner})"));
-        }
-        leases.insert(slot, client_id);
-        Ok(())
+
+        let queue = table.waiters.entry(slot).or_default();
+        queue.push_back(client_id);
+        Ok(LeaseOutcome::Waiting {
+            position: queue.len() as u32,
+        })
     }
 
     fn held_slot(&self, client_id: u64) -> Result<Option<u8>, String> {
-        let leases = self
+        let table = self
             .leases
             .lock()
             .map_err(|_| "lease table is poisoned".to_string())?;
-        Ok(leases
+        Ok(table
+            .owners
             .iter()
             .find_map(|(&slot, &owner)| (owner == client_id).then_some(slot)))
     }
 
-    fn release(&self, client_id: u64, slot: u8) -> Result<(), String> {
-        let mut leases = self
+    fn release(&self, client_id: u64, slot: u8) -> Result<ReleaseOutcome, String> {
+        let mut table = self
             .leases
             .lock()
             .map_err(|_| "lease table is poisoned".to_string())?;
-        match leases.get(&slot).copied() {
+        match table.owners.get(&slot).copied() {
             Some(owner) if owner == client_id => {
-                leases.remove(&slot);
-                Ok(())
+                table.owners.remove(&slot);
+                table.closing.insert(slot);
+                Ok(ReleaseOutcome::Released)
             }
-            Some(_) => Err(format!("slot {slot} is held by another client")),
-            None => Err(format!("slot {slot} is not leased")),
+            owner => {
+                let mut cancelled = false;
+                if let Some(queue) = table.waiters.get_mut(&slot) {
+                    if let Some(index) = queue.iter().position(|&waiter| waiter == client_id) {
+                        queue.remove(index);
+                        cancelled = true;
+                    }
+                }
+                if cancelled {
+                    if table
+                        .waiters
+                        .get(&slot)
+                        .is_some_and(|queue| queue.is_empty())
+                    {
+                        table.waiters.remove(&slot);
+                    }
+                    Ok(ReleaseOutcome::Cancelled)
+                } else if owner.is_some() {
+                    Err(format!("slot {slot} is held by another client"))
+                } else {
+                    Err(format!("slot {slot} is not leased"))
+                }
+            }
         }
+    }
+
+    fn disconnect_client(&self, client_id: u64) -> Result<Option<u8>, String> {
+        let mut table = self
+            .leases
+            .lock()
+            .map_err(|_| "lease table is poisoned".to_string())?;
+        let waiting_slots: Vec<u8> = table
+            .waiters
+            .iter()
+            .filter_map(|(&slot, queue)| queue.contains(&client_id).then_some(slot))
+            .collect();
+        for slot in waiting_slots {
+            let mut remove_queue = false;
+            if let Some(queue) = table.waiters.get_mut(&slot) {
+                queue.retain(|&owner| owner != client_id);
+                remove_queue = queue.is_empty();
+            }
+            if remove_queue {
+                table.waiters.remove(&slot);
+            }
+        }
+        let owned_slot = table
+            .owners
+            .iter()
+            .find_map(|(&slot, &owner)| (owner == client_id).then_some(slot));
+        if let Some(slot) = owned_slot {
+            table.owners.remove(&slot);
+            table.closing.insert(slot);
+        }
+        Ok(owned_slot)
+    }
+
+    fn finish_close(&self, slot: u8) -> Result<(), String> {
+        let mut table = self
+            .leases
+            .lock()
+            .map_err(|_| "lease table is poisoned".to_string())?;
+        table.closing.remove(&slot);
+        Ok(())
     }
 
     fn manage(&self, request: ManageRequest) -> Result<(), String> {
@@ -207,7 +358,7 @@ impl SharedState {
                 .leases
                 .lock()
                 .map_err(|_| "lease table is poisoned".to_string())?;
-            if leases.contains_key(&slot) {
+            if leases.owners.contains_key(&slot) || leases.closing.contains(&slot) {
                 return Err(format!("slot {slot} is busy; release it first"));
             }
         }
@@ -354,19 +505,30 @@ fn handle_client(mut stream: TcpStream, shared: &SharedState) -> io::Result<()> 
             FrameType::Lease => {
                 let request: LeaseRequest = serde_json::from_slice(&frame.payload)
                     .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-                let response = match shared.lease(client_id, request.slot) {
-                    Ok(()) => {
+                let response = match shared.lease(client_id, request.slot, request.wait) {
+                    Ok(LeaseOutcome::Granted) => {
                         lease_slot = Some(request.slot);
                         LeaseResponse {
                             ok: true,
                             slot: request.slot,
                             error: None,
+                            waiting: false,
+                            queue_position: None,
                         }
                     }
+                    Ok(LeaseOutcome::Waiting { position }) => LeaseResponse {
+                        ok: true,
+                        slot: request.slot,
+                        error: None,
+                        waiting: true,
+                        queue_position: Some(position),
+                    },
                     Err(error) => LeaseResponse {
                         ok: false,
                         slot: request.slot,
                         error: Some(error),
+                        waiting: false,
+                        queue_position: None,
                     },
                 };
                 write_json(&mut stream, FrameType::LeaseResponse, &response)?;
@@ -375,12 +537,15 @@ fn handle_client(mut stream: TcpStream, shared: &SharedState) -> io::Result<()> 
                 let request: ReleaseRequest = serde_json::from_slice(&frame.payload)
                     .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
                 let released = shared.release(client_id, request.slot);
-                if released.is_ok() && lease_slot == Some(request.slot) {
-                    lease_slot = None;
+                if matches!(released, Ok(ReleaseOutcome::Released)) {
+                    if lease_slot == Some(request.slot) {
+                        lease_slot = None;
+                    }
                     close_slot(shared, request.slot);
+                    let _ = shared.finish_close(request.slot);
                 }
                 let response = match released {
-                    Ok(()) => ReleaseResponse {
+                    Ok(_) => ReleaseResponse {
                         ok: true,
                         slot: request.slot,
                         error: None,
@@ -417,9 +582,9 @@ fn handle_client(mut stream: TcpStream, shared: &SharedState) -> io::Result<()> 
     }
 
     if authenticated {
-        if let Some(slot) = lease_slot {
-            let _ = shared.release(client_id, slot);
+        if let Ok(Some(slot)) = shared.disconnect_client(client_id) {
             close_slot(shared, slot);
+            let _ = shared.finish_close(slot);
         }
     }
     Ok(())

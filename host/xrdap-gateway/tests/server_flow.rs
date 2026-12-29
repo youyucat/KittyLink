@@ -181,9 +181,35 @@ fn hello(stream: &mut TcpStream, code: &str, token: &str) -> HelloResponse {
 }
 
 fn lease(stream: &mut TcpStream, slot: u8) -> LeaseResponse {
-    write_json(stream, FrameType::Lease, &LeaseRequest { slot });
+    write_json(
+        stream,
+        FrameType::Lease,
+        &LeaseRequest { slot, wait: false },
+    );
     let frame = read_frame(stream).unwrap().unwrap();
     assert_eq!(frame.kind, FrameType::LeaseResponse);
+    serde_json::from_slice(&frame.payload).unwrap()
+}
+
+fn lease_wait(stream: &mut TcpStream, slot: u8, wait: bool) -> serde_json::Value {
+    write_json(
+        stream,
+        FrameType::Lease,
+        &serde_json::json!({ "slot": slot, "wait": wait }),
+    );
+    let frame = read_frame(stream).unwrap().unwrap();
+    assert_eq!(frame.kind, FrameType::LeaseResponse);
+    serde_json::from_slice(&frame.payload).unwrap()
+}
+
+fn release(stream: &mut TcpStream, slot: u8) -> serde_json::Value {
+    write_json(
+        stream,
+        FrameType::Release,
+        &serde_json::json!({ "slot": slot }),
+    );
+    let frame = read_frame(stream).unwrap().unwrap();
+    assert_eq!(frame.kind, FrameType::ReleaseResponse);
     serde_json::from_slice(&frame.payload).unwrap()
 }
 
@@ -316,6 +342,114 @@ fn uart(stream: &mut TcpStream, slot: u8, request: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn same_slot_clients_queue_in_fifo_order_and_hand_off_after_release() {
+    let fake = Arc::new(Mutex::new(FakeState::default()));
+    let transport = FakeTransport::new(Arc::clone(&fake));
+    let (core_tx, _core_thread) = spawn_core(transport, 2, Duration::from_secs(1));
+    let auth = AuthStore::load(None, Some("123456"), false, None).unwrap();
+    let shared = Arc::new(SharedState::new(auth, core_tx, true));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    {
+        let shared = Arc::clone(&shared);
+        let shutdown = Arc::clone(&shutdown);
+        thread::spawn(move || serve(listener, shared, shutdown).unwrap());
+    }
+
+    let mut pc_a = TcpStream::connect(address).unwrap();
+    let paired = hello(&mut pc_a, "123456", "");
+    let token = paired.token.unwrap();
+    let mut pc_b = TcpStream::connect(address).unwrap();
+    assert!(hello(&mut pc_b, "", &token).ok);
+    let mut pc_c = TcpStream::connect(address).unwrap();
+    assert!(hello(&mut pc_c, "", &token).ok);
+
+    assert!(lease(&mut pc_a, 0).ok);
+    let b_queued = lease_wait(&mut pc_b, 0, true);
+    assert_eq!(b_queued["ok"], true);
+    assert_eq!(b_queued["waiting"], true);
+    assert_eq!(b_queued["queue_position"], 1);
+    let c_queued = lease_wait(&mut pc_c, 0, true);
+    assert_eq!(c_queued["ok"], true);
+    assert_eq!(c_queued["waiting"], true);
+    assert_eq!(c_queued["queue_position"], 2);
+    let scans_after_queue = fake.lock().unwrap().scan_queries;
+
+    assert_eq!(release(&mut pc_a, 0)["ok"], true);
+
+    // The second waiter polls first, but FIFO order keeps it behind the current head.
+    let c_still_waiting = lease_wait(&mut pc_c, 0, true);
+    assert_eq!(c_still_waiting["waiting"], true);
+    assert_eq!(c_still_waiting["queue_position"], 2);
+
+    let b_granted = lease_wait(&mut pc_b, 0, true);
+    assert_eq!(b_granted["ok"], true);
+    assert_eq!(b_granted["waiting"], false);
+    assert_eq!(
+        fake.lock().unwrap().scan_queries,
+        scans_after_queue,
+        "queued lease polling must not rescan the transmitter"
+    );
+
+    write_frame(&mut pc_b, FrameType::Dap, &[0, 0x02, 0x01]).unwrap();
+    let b_answer = read_frame(&mut pc_b).unwrap().unwrap();
+    assert_eq!(b_answer.kind, FrameType::DapResponse);
+    assert_eq!(&b_answer.payload, &[0, 0x02, 0x01]);
+
+    write_frame(&mut pc_c, FrameType::Dap, &[0, 0x02, 0x01]).unwrap();
+    let c_denied = read_frame(&mut pc_c).unwrap().unwrap();
+    assert_eq!(c_denied.kind, FrameType::DapResponse);
+    assert_eq!(c_denied.payload[0], 1);
+
+    assert_eq!(release(&mut pc_b, 0)["ok"], true);
+    let c_granted = lease_wait(&mut pc_c, 0, true);
+    assert_eq!(c_granted["ok"], true);
+    assert_eq!(c_granted["waiting"], false);
+    write_frame(&mut pc_c, FrameType::Dap, &[0, 0x02, 0x01]).unwrap();
+    let c_answer = read_frame(&mut pc_c).unwrap().unwrap();
+    assert_eq!(c_answer.kind, FrameType::DapResponse);
+    assert_eq!(&c_answer.payload, &[0, 0x02, 0x01]);
+
+    let mut pc_d = TcpStream::connect(address).unwrap();
+    assert!(hello(&mut pc_d, "", &token).ok);
+    assert_eq!(lease_wait(&mut pc_d, 0, true)["queue_position"], 1);
+    let mut pc_e = TcpStream::connect(address).unwrap();
+    assert!(hello(&mut pc_e, "", &token).ok);
+    assert_eq!(lease_wait(&mut pc_e, 0, true)["queue_position"], 2);
+
+    write_vector(&mut pc_a, FrameType::Slots);
+    let slots_frame = read_frame(&mut pc_a).unwrap().unwrap();
+    let slots: SlotsResponse = serde_json::from_slice(&slots_frame.payload).unwrap();
+    let slot_zero = slots.slots.iter().find(|slot| slot.slot == 0).unwrap();
+    assert!(slot_zero.busy);
+    assert_eq!(slot_zero.waiting_clients, 2);
+
+    // A queued client can cancel without disturbing the active owner.
+    assert_eq!(release(&mut pc_d, 0)["ok"], true);
+    assert_eq!(lease_wait(&mut pc_e, 0, true)["queue_position"], 1);
+
+    // Dropping the active owner also releases the slot and lets the queue head take it.
+    drop(pc_c);
+    let mut e_granted = serde_json::Value::Null;
+    for _ in 0..50 {
+        e_granted = lease_wait(&mut pc_e, 0, true);
+        if e_granted["waiting"] == false {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(e_granted["ok"], true);
+    assert_eq!(e_granted["waiting"], false);
+
+    drop(pc_a);
+    drop(pc_b);
+    drop(pc_d);
+    drop(pc_e);
+    shutdown.store(true, Ordering::Release);
+}
+
+#[test]
 fn uart_waits_for_same_slot_dap_but_runs_on_another_slot() {
     let fake = Arc::new(Mutex::new(FakeState::default()));
     let transport = FakeTransport::new(Arc::clone(&fake));
@@ -346,7 +480,10 @@ fn uart_waits_for_same_slot_dap_but_runs_on_another_slot() {
 
     // DAP on slot 0 makes a following UART poll on the same slot wait.
     write_frame(&mut pc_b, FrameType::Dap, &[0, 0x02, 0x01]).unwrap();
-    assert_eq!(read_frame(&mut pc_b).unwrap().unwrap().kind, FrameType::DapResponse);
+    assert_eq!(
+        read_frame(&mut pc_b).unwrap().unwrap().kind,
+        FrameType::DapResponse
+    );
     let waited = uart(&mut pc_b, 0, &hello_request);
     assert_eq!(waited[0], UART_STATUS_WAIT);
     assert!(u16::from_le_bytes([waited[1], waited[2]]) > 0);

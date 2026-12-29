@@ -5,7 +5,8 @@ KittyLink is a one-to-many wireless debug gateway for the **Horco DAP_HS ESP32-S
 - PC A connects one **transmitter** probe over USB.
 - Up to 8 **receiver** probes connect target boards over a 2.4 GHz private RadioLink.
 - PCs B and C share the transmitter over LAN and each holds a different receiver slot.
-- Different PCs can work with different targets in parallel; one target slot is exclusive to one PC at a time.
+- Different PCs can work with different targets in parallel; multiple developers can also queue for one target slot and take turns automatically.
+- One target slot still has only one active flasher/debugger at a time.
 - Supported workflows include target flashing, OpenOCD debugging, RTT, live variables, peripherals, RTOS and target UART streaming.
 
 > Important: multi-slot KittyLink is provided only by `xrdap-horco-s3-radio.bin`.
@@ -27,14 +28,15 @@ Target C <-- SWD/UART --> Receiver C --/                    |
 The transmitter has one radio and one DAP execution engine. Multi-client concurrency is
 packet-level scheduling, not independent full-rate radios. Interactive DAP commands get
 priority; bulk flash traffic uses a fair queue and cannot be starved. Each slot has one
-exclusive lease, so two PCs cannot operate the same receiver at the same time.
+active exclusive lease. Other PCs can join a FIFO queue and automatically receive the lease
+after the current holder disconnects or yields.
 
 ## Features
 
 - Horco DAP_HS pin mapping with split SWDIO output/readback/direction control.
 - 8-slot RadioLink pairing, aliases, online scanning and receiver identity clearing.
 - `0x87` Hub forwarding with independent per-slot DAP sessions.
-- `xrdap-gateway` with pairing codes, persistent tokens, slot leases and fair scheduling.
+- `xrdap-gateway` with pairing codes, persistent tokens, slot leases, FIFO handoff and fair scheduling.
 - EmberProbe virtual CMSIS-DAP TCP probe reusing OpenOCD flash, GDB, RTT, sampling, peripherals and RTOS.
 - `0x88` target UART command over the Hub, using receiver UART1 (TX GPIO42 / RX GPIO41).
 - UART arbitration: a slot returns `WAIT` while its DAP path is flashing/debugging/RTT/sampling.
@@ -126,7 +128,7 @@ Do not flash `xrdap-horco-s3-wifi.bin` for KittyLink multi-slot use.
 Install the KittyLink-enabled EmberProbe VSIX on PCs A, B and C:
 
 ```powershell
-code --install-extension KittyLink-EmberProbe-0.9.14-win32-x64.vsix
+code --install-extension KittyLink-EmberProbe-0.9.15-win32-x64.vsix
 ```
 
 Reload VS Code after installation. Before connecting KittyLink, set EmberProbe's hardware
@@ -185,7 +187,7 @@ PCs B and C do not connect to the transmitter USB and do not run the gateway.
 2. Click **Sign in** or **Connect receiver**.
 3. Enter PC A's LAN address, for example `192.168.1.20:8765`.
 4. On first use, enter the six-digit pairing code. A persistent token is stored afterwards.
-5. Choose an online, idle receiver slot.
+5. Choose an online receiver slot. A busy slot can be selected to join its FIFO queue.
 
 Network check from PC B/C:
 
@@ -196,7 +198,8 @@ Test-NetConnection 192.168.1.20 -Port 8765
 
 After connecting:
 
-- The slot is leased exclusively to this PC.
+- The slot is leased exclusively to this PC while it is active.
+- If another PC holds the slot, this client waits in queue and connects automatically after the current holder yields.
 - A `KittyLink CMSIS-DAP` virtual probe appears in Debugger Configuration.
 - The extension creates a local CMSIS-DAP TCP bridge and selects the virtual probe.
 - Existing OpenOCD flash, debug, RTT, sampling, peripheral and RTOS workflows can be used normally.
@@ -263,7 +266,7 @@ PC A:
 PC B/C:
 
 1. Connect to PC A's gateway.
-2. Select a free receiver slot.
+2. Select a free receiver slot, or select a busy slot to queue for it.
 3. Flash/debug/RTT or use the target UART.
 4. Disconnect when done so the slot is released.
 
@@ -275,7 +278,7 @@ PC B/C:
 | `Target UART over KittyLink: unavailable` | Update both transmitter and receiver to the firmware containing vendor command `0x88` |
 | `0.0.0.0:8765` from PC B/C does nothing | Use PC A's LAN IP and allow TCP 8765 in Windows Firewall |
 | Receiver offline/unknown | Check power, pairing, distance/antenna, and whether another PC owns it |
-| Slot busy | Another PC holds the exclusive lease; disconnect it first |
+| Slot busy | Another PC is using the slot; click it to queue and wait for the holder to yield |
 | Virtual probe not selectable | Connect the slot, set backend to OpenOCD and reload VS Code |
 | OpenOCD says no matching CMSIS-DAP device | Make sure the request uses the KittyLink local TCP bridge; reconnect the slot; use bundled OpenOCD with the TCP patch |
 | Virtual COM missing | Run Install/configure virtual COM and complete UAC, or use raw TCP/MCP |

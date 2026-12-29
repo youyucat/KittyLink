@@ -17,7 +17,7 @@ KittyLink 当前完整打通的是 **OpenOCD 虚拟 CMSIS-DAP TCP 路径**，不
 - OpenOCD RTOS 任务、栈和线程上下文。
 - 芯片信息读取、目标控制和故障信息读取。
 - EmberProbe Agent 通过同一 OpenOCD 后端执行受确认保护的烧录与访问。
-- A/B/C 等不同电脑占用不同接收端槽位；同一槽位保持独占租约。
+- A/B/C 等不同电脑占用不同接收端槽位；同一槽位保持独占活动租约，并支持 FIFO 排队和主动让出后的自动交接。
 - 目标 UART / 日志：0x88 按槽位读写接收端 UART1，网关 KLY1 UART 帧与插件
   `uart_status/read/write/configure/close` MCP 工具共用同一通道。
 - 远程虚拟 COM：Windows 下可安装官方签名 com0com 3.0.0.0，生成真实 COM 端口对；
