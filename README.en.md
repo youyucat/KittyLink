@@ -1,90 +1,350 @@
 # KittyLink
 
-KittyLink is a one-to-many USB/LAN wireless debug gateway for the Horco DAP_HS ESP32-S3.
-One PC owns a transmitter probe over USB while up to eight receiver probes connect target
-boards over 2.4 GHz. PCs B and C share the transmitter through a LAN gateway, each holding
-a different receiver slot.
+KittyLink is a one-to-many wireless debug gateway for the **Horco DAP_HS ESP32-S3**:
 
-## Highlights
+- PC A connects one **transmitter** probe over USB.
+- Up to 8 **receiver** probes connect target boards over a 2.4 GHz private RadioLink.
+- PCs B and C share the transmitter over LAN and each holds a different receiver slot.
+- Different PCs can work with different targets in parallel; one target slot is exclusive to one PC at a time.
+- Supported workflows include target flashing, OpenOCD debugging, RTT, live variables, peripherals, RTOS and target UART streaming.
 
-- Recovered Horco pinout and split SWDIO path:
-  SWCLK GPIO37, SWDIO output GPIO47, SWDIO readback GPIO35, direction GPIO36, nRESET
-  GPIO40, TDI/TDO GPIO39/38, UART1 GPIO42/41, WS2812 GPIO48, K-B GPIO21.
-- Multi-slot RadioLink with independent per-slot host sessions and a `0x87` Hub command.
-- Two mutually exclusive runtime images: RadioLink and Wi-Fi STA fallback.
-- `xrdap-gateway`: transmitter USB ownership, one-time pairing code, persistent tokens,
-  per-slot exclusive leases, TCP binary transport, and adaptive interactive-first scheduling.
-- EmberProbe integration through a localhost CMSIS-DAP TCP bridge, preserving OpenOCD,
-  flashing, GDB, RTT, variable sampling, peripherals, and RTOS views.
-- Per-slot target UART: receiver vendor command `0x88` accesses UART1 (TX GPIO42 / RX GPIO41),
-  and the gateway exposes KLY1 `Uart` frames for configuration and bidirectional exchange.
-- UART arbitration: a slot returns `WAIT` while its DAP path is flashing, debugging, running
-  RTT or sampling instead of interrupting it; other slots stay independent. UART polls use the
-  gateway fair queue so interactive DAP traffic cannot starve them.
-- Remote virtual COM: EmberProbe on PCs B/C can install/configure a signed com0com pair and
-  always provides a localhost raw UART TCP endpoint plus Agent MCP tools
-  (`uart_status/read/write/configure/close`) when no driver is installed.
+> Important: multi-slot KittyLink is provided only by `xrdap-horco-s3-radio.bin`.
+> `xrdap-horco-s3-wifi.bin` is a mutually exclusive single-machine Wi-Fi fallback image and does not provide the 0x87 Hub.
 
-## Layout
+## How It Works
 
-- `firmware/esp32sx`: Horco ESP32-S3 firmware project
-- `firmware/common`, `firmware/tests`: shared logic and host tests
-- `third_party/xrdap-core`: RadioLink, Hub, sampling, and vendor protocols
-- `third_party/libxr`: firmware dependency with the ESP-IDF 5.5.6 GDMA compatibility fix
-- `host/xrdap-gateway`: USB-to-LAN gateway for computer A
-- `host/xrdap`: host protocol library used by the gateway
-- `firmware/bin`, `host/bin`: release binaries
-- `docs`: hardware, architecture, protocol, and flashing notes
+```text
+Target A <-- SWD/UART --> Receiver A --\
+Target B <-- SWD/UART --> Receiver B ---+-- 2.4 GHz --> Transmitter (USB on PC A)
+Target C <-- SWD/UART --> Receiver C --/                    |
+                                                            | xrdap-gateway
+                                                            | TCP 8765 (LAN)
+                                      +---------------------+---------------------+
+                                      |                                           |
+                                 PC B (slot A)                               PC C (slot B)
+```
 
-## Quick Start
+The transmitter has one radio and one DAP execution engine. Multi-client concurrency is
+packet-level scheduling, not independent full-rate radios. Interactive DAP commands get
+priority; bulk flash traffic uses a fair queue and cannot be starved. Each slot has one
+exclusive lease, so two PCs cannot operate the same receiver at the same time.
 
-On computer A:
+## Features
+
+- Horco DAP_HS pin mapping with split SWDIO output/readback/direction control.
+- 8-slot RadioLink pairing, aliases, online scanning and receiver identity clearing.
+- `0x87` Hub forwarding with independent per-slot DAP sessions.
+- `xrdap-gateway` with pairing codes, persistent tokens, slot leases and fair scheduling.
+- EmberProbe virtual CMSIS-DAP TCP probe reusing OpenOCD flash, GDB, RTT, sampling, peripherals and RTOS.
+- `0x88` target UART command over the Hub, using receiver UART1 (TX GPIO42 / RX GPIO41).
+- UART arbitration: a slot returns `WAIT` while its DAP path is flashing/debugging/RTT/sampling.
+- Virtual Windows COM through signed com0com, plus raw UART TCP and Agent MCP UART tools as a no-driver fallback.
+
+## Hardware And Wiring
+
+You need:
+
+- One Horco DAP_HS ESP32-S3 board as the transmitter.
+- One to eight matching boards as receivers.
+- Target MCU boards.
+- A USB data cable between PC A and the transmitter.
+- PCs A, B and C on the same LAN/switch/hotspot.
+
+### Horco Pinout
+
+| Function | ESP32-S3 GPIO |
+| --- | ---: |
+| K-A / BOOT | 0 |
+| K-B / pairing / clear / slot | 21 |
+| UART1 TX | 42 |
+| UART1 RX | 41 |
+| SWCLK | 37 |
+| SWDIO output | 47 |
+| SWDIO readback input | 35 |
+| SWDIO direction (SGM3157) | 36 |
+| nRESET | 40 |
+| TDI / TDO | 39 / 38 |
+| WS2812 status LED | 48 |
+| USB D- / D+ | 19 / 20 |
+
+Minimum target SWD wiring:
+
+```text
+SWCLK -> target SWCLK
+SWDIO -> target SWDIO
+GND   -> target GND
+```
+
+Optional target UART wiring for receiver UART1:
+
+```text
+Receiver GPIO42 TX -> target RX
+Receiver GPIO41 RX <- target TX
+GND                -> target GND
+```
+
+## Step 1: Flash The Firmware
+
+Flash the same Radio image to the transmitter and every receiver:
+
+```text
+firmware/bin/xrdap-horco-s3-radio.bin
+```
+
+This is a merged image (bootloader + partition table + app) and must be written at address `0x0`.
+
+### Windows Flash Download Tool
+
+1. Put the board into download mode: hold K-A / GPIO0 while powering/resetting.
+2. Select ESP32-S3, the board COM port and baud rate `460800` or `115200`.
+3. Add `xrdap-horco-s3-radio.bin` at address `0x0`.
+4. **Tick the file checkbox.**
+5. Click `START` and wait for `FINISH`.
+6. Reset the board and leave download mode.
+
+### esptool
+
+```powershell
+python -m esptool --chip esp32s3 -b 460800 `
+  --before default_reset --after hard_reset write_flash `
+  0x0 firmware\bin\xrdap-horco-s3-radio.bin
+```
+
+Use `-p COM5` if the port is not auto-detected.
+
+Verify against `SHA256SUMS`:
+
+```powershell
+Get-FileHash firmware\bin\xrdap-horco-s3-radio.bin -Algorithm SHA256
+Get-FileHash host\bin\xrdap-gateway.exe -Algorithm SHA256
+```
+
+Do not flash `xrdap-horco-s3-wifi.bin` for KittyLink multi-slot use.
+
+## Step 2: Install EmberProbe On All PCs
+
+Install the KittyLink-enabled EmberProbe VSIX on PCs A, B and C:
+
+```powershell
+code --install-extension KittyLink-EmberProbe-0.9.12-win32-x64.vsix
+```
+
+Reload VS Code after installation. Before connecting KittyLink, set EmberProbe's hardware
+backend to **OpenOCD**. The KittyLink virtual probe uses the OpenOCD CMSIS-DAP TCP path;
+`probe-rs` and `Near-DAP` cannot reuse it.
+
+## Step 3: Configure PC A (Transmitter)
+
+1. Connect the transmitter board to PC A with a USB data cable.
+2. Open EmberProbe and expand the KittyLink card.
+3. Click **Start gateway**. The extension starts its bundled `xrdap-gateway.exe`.
+4. Note the LAN gateway address, the six-digit pairing code, and the receiver slots.
+
+If more than one probe is attached on PC A, specify the USB serial:
+
+```powershell
+.\host\bin\xrdap-gateway.exe --serial <transmitter-serial> --listen 0.0.0.0:8765
+```
+
+Manual gateway launch:
 
 ```powershell
 .\host\bin\xrdap-gateway.exe --listen 0.0.0.0:8765
 ```
 
-The gateway prints a one-time six-digit pairing code. Add `--serial <serial>` when more
-than one USB probe is attached.
+Fixed pairing code:
 
-On an unconfigured receiver, connect target power or standalone power, short-press K-B
-(GPIO21), and release. The LED blinks quickly while participating in pairing. On a
-configured receiver, hold for 3 seconds and release to pair again, or hold for 6 seconds
-to clear its receiver identity.
+```powershell
+.\host\bin\xrdap-gateway.exe --fixed-pair-code 123456 --listen 0.0.0.0:8765
+```
 
-On computers B and C, run `KittyLink: Connect receiver` in the KittyLink-enabled
-EmberProbe, enter computer A's address, pairing code on first use, and choose a receiver
-slot. Existing EmberProbe flashing, debug, RTT, live-variable, peripheral, and RTOS flows
-then operate normally.
+`0.0.0.0:8765` is the listen address on PC A. PCs B/C must connect to PC A's LAN IP,
+for example `192.168.1.20:8765`. Allow TCP `8765` through PC A's Windows firewall.
 
-Target UART / Agent COM:
+### Pair A Receiver
 
-1. After connecting a KittyLink slot on PC B or C, open the “Target UART / Agent COM” card.
-2. “Install / configure virtual COM” downloads signed com0com 3.0.0.0, asks for UAC once,
-   and creates a COM pair for the Agent and the extension's internal bridge.
-3. Without the driver, the localhost raw UART TCP endpoint and `uart_read` / `uart_write`
-   MCP tools remain available.
-4. UART waits automatically while flashing, debugging, RTT or sampling owns the probe.
+A receiver needs target-board power or standalone power and does not connect to USB during pairing.
+
+1. In PC A's KittyLink card click **Add receiver**.
+2. Choose slot A/B/C or the next empty slot.
+3. Short-press and release K-B / GPIO21 on the target receiver within 10 seconds.
+4. The receiver LED blinks rapidly during pairing and turns green when ready.
+5. The slot should show online and RSSI in the card.
+
+Receiver button gestures:
+
+- Unconfigured: short press K-B to join the current pairing.
+- Configured: hold about 3 seconds and release to pair again.
+- Hold about 6 seconds to clear the local receiver identity.
+
+## Step 4: Connect PCs B And C
+
+PCs B and C do not connect to the transmitter USB and do not run the gateway.
+
+1. Open the KittyLink card in EmberProbe.
+2. Click **Sign in** or **Connect receiver**.
+3. Enter PC A's LAN address, for example `192.168.1.20:8765`.
+4. On first use, enter the six-digit pairing code. A persistent token is stored afterwards.
+5. Choose an online, idle receiver slot.
+
+Network check from PC B/C:
+
+```powershell
+ping 192.168.1.20
+Test-NetConnection 192.168.1.20 -Port 8765
+```
+
+After connecting:
+
+- The slot is leased exclusively to this PC.
+- A `KittyLink CMSIS-DAP` virtual probe appears in Debugger Configuration.
+- The extension creates a local CMSIS-DAP TCP bridge and selects the virtual probe.
+- Existing OpenOCD flash, debug, RTT, sampling, peripheral and RTOS workflows can be used normally.
+
+## Step 5: Flash And Debug The Target
+
+1. Select the target MCU configuration/script.
+2. Select the firmware ELF/HEX/BIN.
+3. Click download in EmberProbe or press F5 to start debugging.
+4. Use RTT, live variables, peripheral registers, RTOS tasks and data breakpoints as usual.
+
+If target flashing fails:
+
+1. Confirm KittyLink is still connected in the current VS Code window.
+2. Check target power and SWCLK/SWDIO/GND wiring.
+3. Confirm the hardware backend is OpenOCD and uses EmberProbe's bundled OpenOCD.
+4. Confirm no other PC holds the same slot.
+5. Reconnect the KittyLink slot if the local TCP bridge is stale.
+
+## Step 6: Target UART, Virtual COM And Agent Access
+
+Receiver UART1 is `GPIO42 TX / GPIO41 RX`, default `115200 8N1`. Configure baud rate,
+data bits, parity and stop bits from the KittyLink card or with `uart_configure`.
+
+### Virtual COM
+
+1. Connect a kittyLink slot on PC B/C.
+2. Click **Install / configure virtual COM**.
+3. Accept the one-time Windows UAC prompt for signed com0com 3.0.0.0.
+4. The card shows the Agent COM port and the internal bridge port.
+5. Open the **Agent COM port** in a terminal, pyserial or the Agent.
+
+Line settings are applied to the target receiver by KittyLink's UART configuration.
+Changing the virtual COM DCB alone does not automatically reconfigure the physical target UART.
+
+The virtual COM is a byte-stream COM. It does not emulate all physical UART features:
+DTR/RTS/DSR/DCD/RI, hardware RTS/CTS flow control, Break, UART error flags and strict real-time timing.
+
+### No-Driver Fallback
+
+Without com0com, the card still shows a local raw UART TCP endpoint (`127.0.0.1:<port>`)
+and Agent MCP tools are available:
+
+- `uart_status`
+- `uart_configure`
+- `uart_read`
+- `uart_write`
+- `uart_close`
+
+### Arbitration
+
+While a slot is flashing, debugging, running RTT or sampling, UART requests wait and do
+not interrupt the active operation. Other slots remain independent. High-rate target logs
+can overflow the receiver's 2 KB UART ring while the probe is busy.
+
+## Daily Checklist
+
+PC A:
+
+1. Power the transmitter, receivers and targets.
+2. Start the KittyLink gateway.
+3. Confirm the required slots are online.
+
+PC B/C:
+
+1. Connect to PC A's gateway.
+2. Select a free receiver slot.
+3. Flash/debug/RTT or use the target UART.
+4. Disconnect when done so the slot is released.
+
+## Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| Gateway says the 0x87 Hub is unsupported | The transmitter or receiver has old firmware or the Wi-Fi image. Flash `xrdap-horco-s3-radio.bin` on both ends |
+| `Target UART over KittyLink: unavailable` | Update both transmitter and receiver to the firmware containing vendor command `0x88` |
+| `0.0.0.0:8765` from PC B/C does nothing | Use PC A's LAN IP and allow TCP 8765 in Windows Firewall |
+| Receiver offline/unknown | Check power, pairing, distance/antenna, and whether another PC owns it |
+| Slot busy | Another PC holds the exclusive lease; disconnect it first |
+| Virtual probe not selectable | Connect the slot, set backend to OpenOCD and reload VS Code |
+| OpenOCD says no matching CMSIS-DAP device | Make sure the request uses the KittyLink local TCP bridge; reconnect the slot; use bundled OpenOCD with the TCP patch |
+| Virtual COM missing | Run Install/configure virtual COM and complete UAC, or use raw TCP/MCP |
+| UART output missing or garbled | Cross TX/RX, connect GND, and configure the correct baud/data/parity/stop bits |
+| UART reports waiting | A flash/debug/RTT/sampling operation owns the slot; wait for it to finish |
+| Radio and Wi-Fi at the same time? | No. RadioLink and Wi-Fi images are separate mutually exclusive modes |
+
+## Security
+
+- The default pairing code is one-time use; successful authentication issues a persistent token.
+- A fixed six-digit code is supported and applies after restarting the gateway.
+- Revoking trusted PCs invalidates all stored tokens.
+- Do not use `--no-auth` outside an isolated lab network.
+- Expose TCP 8765 only on a trusted LAN.
+
+## Repository Layout
+
+| Path | Contents |
+| --- | --- |
+| `firmware/esp32sx` | Horco ESP32-S3 firmware project |
+| `firmware/common`, `firmware/tests` | Shared firmware logic and host tests |
+| `third_party/xrdap-core` | Multi-slot RadioLink, 0x87 Hub, 0x88 UART, sampling and vendor protocols |
+| `third_party/libxr` | Firmware dependency with ESP-IDF 5.5.6 GDMA compatibility fix |
+| `host/xrdap-gateway` | PC A USB-to-LAN gateway |
+| `host/xrdap` | Host protocol library used by the gateway |
+| `firmware/bin` | Prebuilt Radio and Wi-Fi merged images |
+| `host/bin` | Windows x64 gateway executable |
+| `scripts` | Firmware and gateway build scripts |
+| `docs` | Hardware, flashing, architecture and compatibility documents |
 
 ## Build
 
-ESP-IDF 5.5.6 and Rust 1.85 or newer are required.
+Requirements: ESP-IDF 5.5.6 and Rust 1.85 or newer.
 
 ```powershell
 .\scripts\build-all.ps1 -IdfPath D:\esp\v5.5.6\esp-idf
 ```
 
+Gateway only:
+
+```powershell
+cd host
+cargo test -p xrdap-gateway
+cargo build --release -p xrdap-gateway
+```
+
+Firmware only:
+
+```powershell
+.\scripts\build-firmware.ps1 -IdfPath D:\esp\v5.5.6\esp-idf
+```
+
 ## Verification Scope
 
-Automated verification covers complete ESP-IDF 5.5.6 firmware builds, split-pin SWD
-electrical rules, multi-slot persistence and pairing gestures, two-slot Hub interleaving,
-211 host-side radio/protocol tests, gateway authentication/leases/end-to-end forwarding/
-fairness, UART `WAIT` gating and cross-slot independence, `0x88` receiver UART routing, and
-EmberProbe's virtual probe plus OpenOCD CMSIS-DAP TCP path.
+Automated tests cover the Horco split SWDIO contract, multi-slot persistence and pairing
+gestures, two-slot Hub interleaving, gateway authentication and leases, TCP forwarding and
+fair scheduling, UART `WAIT` gating and `0x88` parsing, EmberProbe's OpenOCD TCP bridge, and
+complete ESP-IDF 5.5.6 builds for both Radio and Wi-Fi images.
 
-Wireless range, aggregate board-to-board throughput, real target Flash/GDB/RTT, and
-long-duration stability still require physical hardware acceptance testing.
+Wireless range, board-to-board throughput, target Flash/GDB/RTT, long-running UART and
+different power/wiring setups still require hardware acceptance testing.
+
+## Documentation
+
+- [docs/BOARD.md](docs/BOARD.md): Horco pin mapping
+- [docs/FLASHING.md](docs/FLASHING.md): firmware flashing
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): system architecture
+- [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md): EmberProbe compatibility boundaries
 
 ## License
 
-Apache-2.0. See `third_party/UPSTREAM.md` for third-party provenance and local changes.
+Apache-2.0. Third-party provenance and local changes are listed in `third_party/UPSTREAM.md`.

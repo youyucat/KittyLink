@@ -1,137 +1,423 @@
 # KittyLink
 
-KittyLink 是一套基于 Horco DAP_HS ESP32-S3 的“一主多从”USB / 局域网无线调试方案。
-一台电脑通过 USB 独占一块发送端，最多 8 块接收端通过 2.4 GHz 私有链路连接目标板；
-电脑 B、C 经局域网共享这台发送端，分别占用不同接收端槽位。不同用户操作不同目标时，
-网关按 DAP 命令轮转，并对 RTT、寄存器、断点等交互命令优先，对 Flash 等批量传输限时让行。
+KittyLink 是一套基于 **Horco DAP_HS ESP32-S3** 的一主多从无线调试方案：
 
-## 已实现
+- 电脑 A 用 USB 连接一块**发送端**探针。
+- 最多 8 块**接收端**探针通过 2.4 GHz 私有链路连接不同目标板。
+- 电脑 B、C 通过局域网共享电脑 A 的发送端，各自占用一个接收端槽位。
+- 不同电脑可以操作不同接收端；同一接收端同一时间只允许一台电脑占用。
+- 支持目标 MCU 烧录、OpenOCD 调试、RTT、变量采样、外设、RTOS 和目标 UART 实时读取。
 
-- Horco DAP_HS 的真实引脚映射和分体式 SWDIO 方向控制：
-  - SWCLK：GPIO37
-  - SWDIO 输出：GPIO47
-  - SWDIO 回读：GPIO35
-  - SGM3157 方向控制：GPIO36，低电平输出、高电平回读
-  - nRESET：GPIO40
-  - TDI / TDO：GPIO39 / GPIO38
-  - UART1 TX / RX：GPIO42 / GPIO41
-  - WS2812：GPIO48
-  - K-A / BOOT：GPIO0，K-B / 配对与清除：GPIO21
-  - USB D- / D+：GPIO19 / GPIO20
-- ESP-IDF 5.5.6 下的 Horco Radio 与 Wi-Fi 两个互斥备用镜像。
-- `0x87` 多槽 Hub 转发命令：每个槽位保留独立的 `HostSession`、SWD 时钟和远端 DAP 状态。
-- 无线 8 槽配对、别名、在线扫描、接收端按键配对与清除。
-- 接收端配对完成后显示绿色就绪呼吸灯；每次槽位查询先用 `0x25` 无损扫描刷新在线状态，
-  拔掉接收端后不会继续显示旧的在线状态和 RSSI。
-- 在线探测使用 30 ms 窗口并在新版 `renew-only PING` 无响应时回退旧版 2 字节 PING，
-  兼容旧固件接收端并降低多槽扫描漏检概率。
-- 网关按槽位分别发送单槽 `0x25` 探测并留出射频切换稳定时间；调试会话占用导致无法扫描
-  时显示“状态未知”，不把缓存状态误报为在线或离线。
-- `xrdap-gateway`：独占发送端 USB，提供 TCP 二进制转发、一次性配对码、持久令牌、
-  每槽独占租约、交互优先/批量防饿死调度。
-- EmberProbe 适配：连接网关后在电脑 B、C 本地启动 CMSIS-DAP TCP 桥，现有 OpenOCD、
-  烧录、GDB、RTT、变量采样、外设和 RTOS 功能继续复用。
-- 目标串口：接收端 `0x88` 厂商命令按槽位访问本板 UART1（TX GPIO42 / RX GPIO41），
-  网关 KLY1 `Uart` 帧支持参数配置、双向读写和关闭；发送端仍在 `0x87` Hub 中按槽位调度。
-- 串口仲裁：同一槽位 DAP 正在烧录、调试、RTT 或采样时，UART 返回等待（`WAIT`）而不是
-  抢占或打断；不同槽位可继续并行。网关把 UART 作为批量流参与公平队列，避免被交互命令饿死。
-- 远程虚拟串口：电脑 B、C 的 EmberProbe 可一键配置 com0com 真实虚拟 COM；同时始终提供
-  本机 `127.0.0.1` UART TCP 与 Agent MCP 工具（`uart_status/read/write/configure/close`），
-  无驱动时也能实时读取目标日志。
+> 重要：KittyLink 的多槽无线功能只存在于 `xrdap-horco-s3-radio.bin`。
+> `xrdap-horco-s3-wifi.bin` 是互斥的单机 Wi-Fi 备用镜像，不能用于一主多从网关。
 
-## 目录
+## 工作原理
 
-| 路径 | 内容 |
-| --- | --- |
-| `firmware/esp32sx` | Horco ESP32-S3 固件工程 |
-| `firmware/common`, `firmware/tests` | 共有固件逻辑与宿主单元测试 |
-| `third_party/xrdap-core` | 多槽 RadioLink、0x87 Hub、采样与厂商协议 |
-| `third_party/libxr` | 固件依赖，包含 ESP-IDF 5.5.6 GDMA 枚举兼容修复 |
-| `host/xrdap-gateway` | 电脑 A 的 USB→LAN 网关 |
-| `host/xrdap` | 网关使用的 XR-DAP 主机库 |
-| `firmware/bin` | 已编译的合并固件 |
-| `host/bin` | Windows x64 网关可执行文件 |
-| `scripts` | 固件和网关构建脚本 |
-| `docs` | 硬件、架构、协议与烧录说明 |
-| `docs/COMPATIBILITY.md` | EmberProbe 功能兼容性与未适配范围 |
-
-## 工作方式
-
-1. 每块 Horco 板烧写同一份 `xrdap-horco-s3-radio.bin`。连接电脑 USB 的板作为发送端，
-   连接目标且未被 USB 主机占用的板作为接收端。
-2. 发送端在电脑 A 上独占一块接收端槽位；电脑 B、C 不直接接触发送端 USB，而是连接
-   `xrdap-gateway` 的 TCP 端口。
-3. 不同接收端可由不同客户端同时持有租约。发送端一次只处理一条无线 DAP 命令，但会在
-   客户端和槽位之间调度，因此交互延迟可测，两个客户端不会共享或清除彼此的 DAP 会话。
-4. 单个槽位同一时间只有一个独占租约，第二个客户端会收到明确的 `busy` 错误。
-
-“并行”是数据包/命令级分时，不是 ESP32-S3 上两套独立射频或两套独立 SWD 硬件同时满速。
-单客户端独占全部可用链路带宽；多客户端共享总带宽。
-
-## 快速开始
-
-电脑 A：
-
-```powershell
-.\host\bin\xrdap-gateway.exe --listen 0.0.0.0:8765
+```text
+                        2.4 GHz RadioLink（最多 8 个槽位）
+目标板 A ◄── SWD/UART ── 接收端 A ──┐
+目标板 B ◄── SWD/UART ── 接收端 B ──┼── 发送端（插在电脑 A USB）
+目标板 C ◄── SWD/UART ── 接收端 C ──┘            │
+                                                 │ xrdap-gateway
+                                                 │ TCP 8765（局域网）
+                              ┌──────────────────┴──────────────────┐
+                              │                                     │
+                          电脑 B（槽位 A）                    电脑 C（槽位 B）
 ```
 
-网关会打印六位一次性配对码。用 USB 序列号在插有多块探针时明确指定发送端：
+发送端只有一套 2.4 GHz 射频和一套 DAP 执行资源，因此：
+
+- 单台电脑连接一个接收端时，独占整条无线链路带宽。
+- 多台电脑同时使用时，网关按槽位和命令类型分时调度，属于**数据包级并行**。
+- RTT、内存读取、断点、寄存器等交互命令优先；Flash 等批量传输使用公平队列，保证不会被饿死。
+- 同一槽位是独占租约，第二台电脑会收到明确的 `busy` 错误。
+
+## 主要功能
+
+- Horco DAP_HS 真实引脚和分体式 SWDIO 方向控制。
+- 8 槽 RadioLink 配对、别名、在线扫描、清除和掉线刷新。
+- `0x87` 多槽 Hub：每个槽位保留独立 DAP 会话、SWD 时钟和远端状态。
+- `xrdap-gateway`：独占发送端 USB，提供 TCP 网关、认证令牌、槽位租约和公平调度。
+- EmberProbe 虚拟 CMSIS-DAP TCP 探针：复用原版 OpenOCD、烧录、调试、RTT、采样、外设和 RTOS 功能。
+- `0x88` 目标 UART：按槽位访问接收端 UART1（TX GPIO42 / RX GPIO41），支持参数配置和双向读写。
+- 串口等待仲裁：同一槽位正在烧录、调试、RTT 或采样时，UART 返回等待，不打断当前操作。
+- 远程虚拟 COM：电脑 B/C 可在 EmberProbe 中一键安装/配置 com0com 真实 COM 口。
+- Raw UART TCP 与 Agent MCP 工具：未安装虚拟 COM 驱动时仍可读取目标串口。
+
+## 硬件和接线
+
+### 需要的设备
+
+- 1 块作为发送端的 Horco DAP_HS ESP32-S3 板。
+- 1–8 块作为接收端的同型号板。
+- 需要调试的目标板。
+- 电脑 A 与目标发送端之间使用支持数据传输的 USB 线。
+- 电脑 A、B、C 在同一局域网（同一个路由器/交换机/热点）。
+
+### Horco 引脚
+
+| 功能 | ESP32-S3 GPIO | 说明 |
+| --- | ---: | --- |
+| K-A / BOOT | 0 | 下载模式 |
+| K-B | 21 | 配对、清除、切槽 |
+| UART1 TX | 42 | 目标串口 TX |
+| UART1 RX | 41 | 目标串口 RX |
+| SWCLK / TCK | 37 | 调试时钟 |
+| SWDIO 输出 | 47 | 经 100 Ω 到目标 DIO |
+| SWDIO 回读 | 35 | 仅输入 |
+| SWDIO 方向 | 36 | SGM3157 控制 |
+| nRESET | 40 | 低有效 |
+| TDI / TDO | 39 / 38 | 当前 Horco 配置不启用 JTAG |
+| WS2812 | 48 | 状态灯 |
+| USB D- / D+ | 19 / 20 | 原生 USB |
+
+目标 SWD 至少连接：
+
+```text
+SWCLK -> 目标 SWCLK
+SWDIO -> 目标 SWDIO
+GND   -> 目标 GND
+```
+
+如果需要复位控制，再把 `nRESET` 接到目标复位脚。
+
+目标 UART 需要交叉连接：
+
+```text
+接收端 UART1 TX (GPIO42) -> 目标 RX
+接收端 UART1 RX (GPIO41) <- 目标 TX
+GND                      -> 目标 GND
+```
+
+## 第一步：给所有开发板烧录固件
+
+发送端和所有接收端都烧录同一份 Radio 镜像：
+
+```text
+firmware/bin/xrdap-horco-s3-radio.bin
+```
+
+这是合并镜像，包含 bootloader、分区表和应用，烧录地址必须是 `0x0`。
+
+### 方法 A：Windows Flash Download Tool
+
+1. 让开发板进入下载模式：按住 K-A / GPIO0 上电，或使用 Horco 板原有的下载流程。
+2. 打开 Flash Download Tool，选择 ESP32-S3。
+3. 选择开发板对应的 COM 口，波特率可选 `460800` 或 `115200`。
+4. 添加 `xrdap-horco-s3-radio.bin`，地址填写 `0x0`。
+5. **勾选该文件前面的复选框**。
+6. 点击 `START`，等待工具显示 `FINISH`。
+7. 复位开发板，退出下载模式。
+
+### 方法 B：esptool
+
+```powershell
+python -m esptool --chip esp32s3 -b 460800 `
+  --before default_reset --after hard_reset write_flash `
+  0x0 firmware\bin\xrdap-horco-s3-radio.bin
+```
+
+如果端口不是自动识别，增加 `-p COM5`：
+
+```powershell
+python -m esptool --chip esp32s3 -p COM5 -b 460800 `
+  write_flash 0x0 firmware\bin\xrdap-horco-s3-radio.bin
+```
+
+### 校验固件
+
+烧录前可和仓库根目录的 `SHA256SUMS` 对比：
+
+```powershell
+Get-FileHash firmware\bin\xrdap-horco-s3-radio.bin -Algorithm SHA256
+Get-FileHash host\bin\xrdap-gateway.exe -Algorithm SHA256
+```
+
+> 不要把 `xrdap-horco-s3-wifi.bin` 当成 KittyLink 多槽镜像。Wi-Fi 镜像是独立备用模式，
+> 烧录后 0x87 Hub 和 KittyLink 网关不可用，需要重新烧回 Radio 镜像。
+
+## 第二步：在电脑 A、B、C 安装 EmberProbe
+
+三台电脑都需要安装带 KittyLink 适配的 EmberProbe 插件。当前发布包为：
+
+```text
+KittyLink-EmberProbe-0.9.12-win32-x64.vsix
+```
+
+在 VS Code 中安装：
+
+```powershell
+code --install-extension KittyLink-EmberProbe-0.9.12-win32-x64.vsix
+```
+
+也可以在 VS Code 扩展面板中使用“从 VSIX 安装”，然后重载窗口。
+
+连接 KittyLink 前，先在 EmberProbe 的“MCU 配置 → 硬件后端”选择 **OpenOCD**。
+KittyLink 虚拟探针走 OpenOCD 的 CMSIS-DAP TCP 路径，`probe-rs` 和 `Near-DAP` 后端不能复用该虚拟探针。
+
+## 第三步：配置电脑 A（发送端）
+
+电脑 A 是唯一连接发送端 USB 的电脑，也是唯一运行 `xrdap-gateway` 的电脑。
+
+### 1. 连接发送端
+
+用 USB 数据线把发送端接到电脑 A。推荐只接一块发送端，避免网关误选。
+
+如果电脑 A 同时连接了多块探针，可以在启动网关时选择发送端 USB 序列号，或者使用命令行：
 
 ```powershell
 .\host\bin\xrdap-gateway.exe --serial <发送端序列号> --listen 0.0.0.0:8765
 ```
 
-需要固定、可重复使用的配对码时：
+### 2. 启动网关
+
+在电脑 A 的 EmberProbe 侧栏打开 **KittyLink** 卡片，点击“启动网关”。
+
+插件会自动启动随扩展打包的 `xrdap-gateway.exe`，并显示：
+
+- 本机监听地址，例如 `0.0.0.0:8765`。
+- 电脑 B/C 应填写的局域网地址，例如 `192.168.1.20:8765`。
+- 六位一次性配对码。
+
+也可以手动启动：
+
+```powershell
+.\host\bin\xrdap-gateway.exe --listen 0.0.0.0:8765
+```
+
+固定配对码：
 
 ```powershell
 .\host\bin\xrdap-gateway.exe --fixed-pair-code 123456 --listen 0.0.0.0:8765
 ```
 
-`0.0.0.0` 是监听地址；电脑 B、C 必须填写电脑 A 的局域网 IP，例如
-`192.168.10.49:8765`。EmberProbe 侧栏会直接显示可用的局域网网关地址。
+在插件里设置固定配对码后，需要重启网关才会生效。
 
-接收端配对：接收端只需接目标板或独立供电，不需要接电脑 USB。未配置时短按目标接收端的
-K-B（GPIO21）后松手，LED 快闪表示参与本次配对；已配置时按住 3 秒再松手重新配对，
-按住 6 秒清除本机接收端身份。K-A / GPIO0 保留给 ESP32-S3 下载模式。
+> `0.0.0.0:8765` 是电脑 A 的监听地址，不是电脑 B/C 的连接地址。
+> 电脑 B/C 必须填写电脑 A 的实际局域网 IP，例如 `192.168.1.20:8765`。
 
-也可以在电脑 A 的 EmberProbe 中直接执行 `KittyLink: 添加接收端`：选择 A、B、C 对应的
-槽位或下一个空槽，发送端会自动进入指定槽位的配对状态，随后在 10 秒内短按目标接收端的
-K-B 即可。`KittyLink: 重命名接收端` 可设置 A/B/C 等别名，`KittyLink: 清除接收端配对`
-可删除发送端保存的槽位记录。
+如果电脑 B/C 连不上，检查 Windows 防火墙是否允许 `xrdap-gateway.exe` 的 TCP `8765` 入站，
+并确认三台电脑在同一个网段。
 
-EmberProbe 侧栏提供独立的“调试器配置”和 KittyLink 操作卡片；后者集中提供网关启停、
-接收端列表、添加/重命名/清除、点击槽位直接连接、登录远程网关、固定配对码设置、
-本机局域网网关地址和实时状态。
+### 3. 添加和配对接收端
 
-电脑 B、C 在已安装 KittyLink 适配的 EmberProbe 中执行：
+接收端不需要连接电脑 USB，只需要：
 
-1. `KittyLink: 连接接收端`
-2. 输入电脑 A 的地址，例如 `192.168.1.20:8765`
-3. 首次输入网关打印的六位配对码，之后使用工作区保存的持久令牌
-4. 选择接收端槽位
+- 接上目标板供电，或使用独立电源；
+- 天线和无线链路正常；
+- 已烧录同一份 Radio 固件。
 
-随后按 EmberProbe 原有流程选择目标 MCU 并烧录、调试或采集 RTT/变量。
+在电脑 A 的 KittyLink 卡片中点击“添加接收端”：
 
-目标 UART / Agent 串口：
+1. 选择 A、B、C 对应的槽位，或选择“下一个空槽”。
+2. 发送端会进入指定槽位的等待配对状态。
+3. 在 10 秒内短按目标接收端的 K-B / GPIO21，然后松手。
+4. 接收端 LED 快速闪烁表示正在参与配对。
+5. 配对成功后接收端 LED 显示绿色就绪状态，卡片显示槽位在线状态和 RSSI。
 
-1. 电脑 B、C 连接 KittyLink 槽位后，侧栏“目标串口 / Agent COM”会显示状态。
-2. 点击“安装/配置虚拟串口”会下载官方签名的 com0com 3.0.0.0，弹出一次 Windows UAC，
-   创建一对虚拟 COM；Agent 使用面板显示的 COM 口，插件内部桥接另一端。
-3. 未安装驱动时，面板仍会显示 `127.0.0.1:<端口>` Raw UART TCP 地址，Agent 可直接调用
-   `uart_read/uart_write` MCP 工具。
-4. 默认 115200 8N1；点击“配置串口”或调用 `uart_configure` 可改为其他波特率与校验参数。
-   烧录/调试/RTT/采样期间串口自动进入“等待探针空闲”，不会打断当前操作。
+也可以控制接收端本机手势：
 
-## 构建
+- 未配置时：短按 K-B 后松手，参与当前配对。
+- 已配置时：按住 K-B 约 3 秒后松手，重新配对当前槽位。
+- 按住 K-B 约 6 秒，清除接收端本机配对身份。
+- 已配对发送端上短按 K-B 可切换当前槽位（辅助功能，日常建议使用插件槽位列表）。
 
-需要 ESP-IDF 5.5.6 和 Rust 1.85 或更新版本。
+配对完成后，可以在插件中“重命名接收端”设置 A/B/C 等别名。
+
+## 第四步：配置电脑 B、C（远程客户端）
+
+电脑 B、C 不需要连接发送端 USB，也不需要运行 `xrdap-gateway.exe`。
+
+### 1. 登录网关
+
+在电脑 B 或 C 的 EmberProbe 侧栏打开 KittyLink 卡片，点击“登录网关”或“连接接收端”。
+
+输入电脑 A 的局域网地址：
+
+```text
+192.168.1.20:8765
+```
+
+首次连接时输入电脑 A 网关显示的六位配对码。连接成功后插件会保存持久令牌，后续不需要重复输入配对码。
+
+如果无法登录，先在电脑 B/C 验证网络：
+
+```powershell
+ping 192.168.1.20
+Test-NetConnection 192.168.1.20 -Port 8765
+```
+
+### 2. 选择接收端槽位
+
+在槽位列表中选择目标接收端。每个槽位同一时间只允许一台电脑占用：
+
+- 槽位在线且空闲：可以连接。
+- 槽位被其他电脑占用：显示忙碌，不能重复占用。
+- 槽位离线或状态未知：检查接收端供电、距离和配对状态。
+
+连接成功后：
+
+- 侧栏显示已连接槽位和本地 CMSIS-DAP TCP 端口。
+- “调试器配置”中出现 `KittyLink CMSIS-DAP` 虚拟探针。
+- 插件会把虚拟探针作为当前探针。
+- 电脑 A 的网关继续持有发送端 USB，不需要人工切换。
+
+## 第五步：烧录和调试目标 MCU
+
+电脑 B/C 连接 KittyLink 槽位后，后续操作和真实 CMSIS-DAP 探针基本一致：
+
+1. 在 EmberProbe 中选择 MCU 目标脚本或芯片配置。
+2. 选择要烧录的 ELF/HEX/BIN。
+3. 点击 EmberProbe 下载或按 F5 启动调试。
+4. 使用 RTT、变量采样、外设寄存器、RTOS 任务和数据断点等原有功能。
+
+烧录或调试失败时，按顺序检查：
+
+1. 当前 VS Code 窗口是否仍显示 KittyLink 已连接。
+2. 目标是否上电，SWCLK/SWDIO/GND 接线是否正确。
+3. 当前 EmberProbe 硬件后端是否为 **OpenOCD**。
+4. 是否使用了未包含 CMSIS-DAP TCP 补丁的外部 OpenOCD；建议使用插件自带 OpenOCD。
+5. 目标槽位是否被其他电脑占用。
+6. 如果是本地 TCP 桥错误，断开后重新执行 `KittyLink: 连接接收端`。
+
+## 第六步：目标 UART、虚拟 COM 和 Agent 实时读取
+
+### 1. 接线和参数
+
+接收端的目标串口使用 UART1：
+
+```text
+GPIO42 TX -> 目标 RX
+GPIO41 RX <- 目标 TX
+GND       -> 目标 GND
+```
+
+默认参数为 `115200 8N1`。在 KittyLink 卡片中点击“配置串口”，或通过 Agent MCP 调用：
+
+```json
+{
+  "baud": 115200,
+  "dataBits": 8,
+  "parity": "none",
+  "stopBits": 1
+}
+```
+
+目标串口参数由插件发送到接收端生效，不是在 Windows 虚拟 COM 的另一端改 DCB 就会自动同步。
+
+### 2. 创建真实虚拟 COM
+
+1. 在电脑 B/C 连接 KittyLink 槽位。
+2. 在 KittyLink 卡片点击“安装/配置虚拟串口”。
+3. 确认下载官方签名的 com0com 3.0.0.0，并在 Windows UAC 提示中允许一次管理员授权。
+4. 插件会创建一对 COM 端口，并显示：
+   - Agent 使用的 COM 口；
+   - EmberProbe 内部桥接使用的 COM 口。
+5. Agent、串口终端或 pyserial 打开**面板显示的 Agent COM 口**即可读取目标日志和发送数据。
+
+虚拟 COM 是字节流级串口，适合日志、命令行和 Agent 实时读取。它不提供物理 UART 的全部 Modem
+控制线、RTS/CTS 硬件流控、Break 和 UART 错误状态。
+
+### 3. 不安装驱动时的读取方式
+
+未安装 com0com 驱动时，KittyLink 仍提供本地 Raw UART TCP 地址：
+
+```text
+127.0.0.1:<端口>
+```
+
+同时 Agent 可以使用 EmberProbe MCP 工具：
+
+- `uart_status`：查看串口状态、端口、参数和缓冲。
+- `uart_configure`：设置目标串口参数。
+- `uart_read`：读取目标 UART 数据，可设置读取长度和等待超时。
+- `uart_write`：发送数据到目标 UART。
+- `uart_close`：停止当前 UART 会话。
+
+### 4. 串口和烧录/调试的仲裁
+
+同一槽位正在烧录、调试、RTT 或实时采样时：
+
+- UART 请求返回“等待探针空闲”；
+- 不会打断当前烧录或调试；
+- 其他接收端槽位不受影响；
+- 当前操作结束后，UART 自动恢复读取。
+
+如果目标板在探针忙碌期间高速持续打印，接收端 2 KB UART 接收环可能丢掉最旧数据。
+这是为了避免串口抢占无线调试链路；需要完整日志时，应在稳定采样或调试结束后再捕获。
+
+## 日常使用流程
+
+### 电脑 A
+
+1. 插好发送端 USB、接收端电源和目标板。
+2. 打开 EmberProbe，确认 KittyLink 网关在运行。
+3. 确认接收端槽位在线；如有新接收端，执行“添加接收端”。
+
+### 电脑 B/C
+
+1. 打开已安装 KittyLink 适配 EmberProbe 的 VS Code 工作区。
+2. 点击“连接接收端”，填写电脑 A 的局域网地址。
+3. 选择空闲槽位。
+4. 烧录、调试、RTT 或读取 UART。
+5. 使用结束后断开 KittyLink，释放槽位给其他电脑。
+
+## 常见问题排查
+
+| 现象 | 检查项 |
+| --- | --- |
+| 网关报 `0x87 Hub` 不支持 | 发送端或接收端刷了旧固件，或者刷成了 Wi-Fi 镜像。发送端和所有接收端都必须刷 `xrdap-horco-s3-radio.bin` |
+| 网关输出 `Target UART over KittyLink: unavailable` | 发送端/接收端固件不是当前 Radio 版本；确认两端都更新到了包含 `0x88` 的固件 |
+| 电脑 B/C 输入 `0.0.0.0:8765` 没反应 | `0.0.0.0` 只是电脑 A 的监听地址；改填电脑 A 的局域网 IP；检查防火墙 TCP 8765 |
+| 接收端一直离线/状态未知 | 检查接收端供电、是否已配对、是否被其他电脑占用、距离和天线；点击刷新槽位 |
+| 槽位显示忙碌 | 另一台电脑持有该槽位的独占租约；让那台电脑先断开 |
+| 无法选择 KittyLink 虚拟探针 | 确认电脑 B/C 已连接接收端，硬件后端为 OpenOCD，并重载 VS Code |
+| OpenOCD 报 `unable to find a matching CMSIS-DAP device` | 当前不是 KittyLink 本地 TCP 桥路径；确认驱动/固件/OpenOCD 版本，重新连接槽位，不要误把它归因于电脑 B/C 没有插 USB 探针 |
+| 烧录失败 | 检查目标供电、SWD 接线、槽位在线、没有其他电脑占用；确认插件使用自带 OpenOCD 和 CMSIS-DAP TCP 补丁 |
+| 虚拟 COM 没出现 | 点击“安装/配置虚拟串口”，完成 UAC；或查看设备管理器中的 com0com 端口；也可以先用 Raw UART TCP / MCP |
+| 串口没有输出或乱码 | 检查 TX/RX 交叉、共地；在 KittyLink 面板或 `uart_configure` 设置正确波特率、数据位、校验和停止位 |
+| 串口状态显示等待 | 同一槽位正在烧录、调试、RTT 或采样；这是正常仲裁，等当前操作结束会自动恢复 |
+| 无线和 Wi-Fi 能不能同时用 | 不能。RadioLink 镜像和 Wi-Fi 镜像是互斥备用模式，需要重新烧录镜像切换 |
+
+## 固定配对码与安全
+
+- 默认网关使用一次性六位配对码；首次认证后签发持久令牌。
+- 设置固定配对码后，所有客户端可以先输入固定码获取持久令牌。
+- 修改固定配对码后需要重启网关。
+- “清除已授权电脑”会使所有现有令牌失效，客户端需要重新输入配对码。
+- 除非是在隔离实验网络，否则不要使用 `--no-auth`。
+- 建议只在可信局域网使用，并在电脑 A 防火墙只开放必要的 TCP 8765 端口。
+
+## 仓库结构
+
+| 路径 | 内容 |
+| --- | --- |
+| `firmware/esp32sx` | Horco ESP32-S3 固件工程 |
+| `firmware/common`, `firmware/tests` | 固件公共代码和宿主单元测试 |
+| `third_party/xrdap-core` | 多槽 RadioLink、0x87 Hub、0x88 UART、采样与厂商协议 |
+| `third_party/libxr` | 固件依赖（含 ESP-IDF 5.5.6 GDMA 兼容修复） |
+| `host/xrdap-gateway` | 电脑 A 的 USB→LAN 网关 |
+| `host/xrdap` | 网关使用的主机协议库 |
+| `firmware/bin` | 已编译的 Radio / Wi-Fi 合并镜像 |
+| `host/bin` | Windows x64 网关程序 |
+| `scripts` | 固件和网关构建脚本 |
+| `docs` | 硬件、烧录、架构、兼容性文档 |
+| `docs/COMPATIBILITY.md` | EmberProbe 功能兼容性与边界 |
+
+## 从源码构建
+
+需要：
+
+- ESP-IDF 5.5.6
+- Rust 1.85 或更新版本
+
+完整构建：
 
 ```powershell
 .\scripts\build-all.ps1 -IdfPath D:\esp\v5.5.6\esp-idf
 ```
 
-只构建主机网关：
+只构建并测试主机网关：
 
 ```powershell
 cd host
@@ -139,20 +425,34 @@ cargo test -p xrdap-gateway
 cargo build --release -p xrdap-gateway
 ```
 
+构建固件：
+
+```powershell
+.\scripts\build-firmware.ps1 -IdfPath D:\esp\v5.5.6\esp-idf
+```
+
 ## 验证边界
 
-本仓库的自动测试已验证：
+自动化测试已覆盖：
 
-- 两个 ESP32-S3 固件镜像在 ESP-IDF 5.5.6 下完整编译、链接并生成合并镜像。
-- SWD 分体引脚电气状态、多槽持久化、配对手势、Hub 两槽交错与独立会话。
-- `xrdap-core` Windows 可运行的 211 个协议/无线电/厂商扩展用例。
-- 网关认证、一次性配对码、持久令牌、独占租约、TCP 端到端转发和调度公平性。
-- EmberProbe 的虚拟探针、OpenOCD CMSIS-DAP TCP 参数与本地桥测试。
-- 网关 UART `WAIT` 门控、跨槽位独立 UART/DAP、`0x88` 请求长度与接收端路由单元测试。
+- Horco SWD 分体引脚电气约束。
+- 多槽配对持久化、按键手势、LED 状态。
+- 两槽 Hub 交错转发、独立会话。
+- 网关配对码、持久令牌、独占租约、TCP 转发和公平调度。
+- UART `WAIT` 门控、不同槽位独立 DAP/UART、0x88 协议长度和参数校验。
+- EmberProbe 虚拟 CMSIS-DAP TCP 桥、OpenOCD TCP 参数继承、目标扫描和部署身份。
+- ESP-IDF 5.5.6 下 Radio 与 Wi-Fi 两个固件镜像的完整编译、链接和合并。
 
-真实硬件上的无线距离、板间吞吐、目标 Flash/GDB/RTT 和长时间稳定性仍需使用实物验收。
-自动测试和交叉编译不能替代这一步。
+无线距离、板间吞吐、真实目标 Flash/GDB/RTT、目标 UART 长时间稳定性和不同供电/接线条件
+仍需实物验收。
+
+## 相关文档
+
+- [docs/BOARD.md](docs/BOARD.md)：Horco 引脚和硬件映射
+- [docs/FLASHING.md](docs/FLASHING.md)：固件烧录
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：系统架构
+- [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)：EmberProbe 功能兼容性
 
 ## 许可证
 
-Apache-2.0。第三方来源与本地修改见 `third_party/UPSTREAM.md`。
+Apache-2.0。第三方来源和本地修改见 `third_party/UPSTREAM.md`。
