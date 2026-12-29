@@ -452,6 +452,7 @@ cargo build --release -p xrdap-gateway
 - [docs/FLASHING.md](docs/FLASHING.md)：固件烧录
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：系统架构
 - [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)：EmberProbe 功能兼容性
+- [docs/ROBOMASTER_OPEN_SOURCE.md](docs/ROBOMASTER_OPEN_SOURCE.md)：RoboMaster 开源项目说明
 
 ## 许可证
 
