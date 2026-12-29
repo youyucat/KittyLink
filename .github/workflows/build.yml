@@ -15,10 +15,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Test gateway
         working-directory: host
-        run: cargo test -p xrdap-gateway
+        run: cargo test -p kittylink-gateway
       - name: Build gateway
         working-directory: host
-        run: cargo build --release -p xrdap-gateway
+        run: cargo build --release -p kittylink-gateway
 
   firmware:
     runs-on: ubuntu-latest
@@ -28,11 +28,11 @@ jobs:
       matrix:
         include:
           - name: radio
-            asset: xrdap-horco-s3-radio.bin
+            asset: kittylink-horco-s3-radio.bin
             defaults: sdkconfig.defaults;sdkconfig.defaults.horco_s3;sdkconfig.defaults.radio
             dir: build-radio
           - name: wifi
-            asset: xrdap-horco-s3-wifi.bin
+            asset: kittylink-horco-s3-wifi.bin
             defaults: sdkconfig.defaults;sdkconfig.defaults.horco_s3
             dir: build-wifi
     steps:

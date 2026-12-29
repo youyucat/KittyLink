@@ -23,4 +23,4 @@ idf_build_set_property(DEPENDENCIES_LOCK "${CMAKE_CURRENT_LIST_DIR}/dependencies
 # region, which makes the SWD hot path more compact.
 idf_build_set_property(COMPILE_OPTIONS "-fira-region=one" APPEND)
 set(PROJECT_VER "0.7.0")
-project(xrdap_esp32sx)
+project(kittylink_esp32sx)

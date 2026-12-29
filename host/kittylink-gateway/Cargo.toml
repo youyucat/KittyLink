@@ -1,12 +1,12 @@
 [package]
-name = "xrdap-gateway"
-description = "KittyLink USB-to-LAN gateway for multi-client XR-DAP radio debugging"
+name = "kittylink-gateway"
+description = "KittyLink USB-to-LAN gateway for multi-client wireless debug slots"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "xrdap-gateway"
+name = "kittylink-gateway"
 path = "src/main.rs"
 doc = false
 

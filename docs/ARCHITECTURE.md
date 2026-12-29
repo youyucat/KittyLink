@@ -6,7 +6,7 @@
 电脑 B/C EmberProbe
   -> 本机回环 CMSIS-DAP TCP 桥
   -> KittyLink TCP (KLY1 二进制帧)
-  -> 电脑 A xrdap-gateway
+  -> 电脑 A kittylink-gateway
   -> USB DAP 0x87 Hub 命令
   -> ESP32-S3 发送端 HubHost[slot]
   -> 多槽 RadioLink

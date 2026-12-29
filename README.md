@@ -9,8 +9,23 @@ KittyLink 是一套基于 **Horco DAP_HS ESP32-S3** 的一主多从无线调试�
 - 同一接收端同一时间仍只允许一台电脑实际烧录或调试，避免两个操作互相破坏。
 - 支持目标 MCU 烧录、OpenOCD 调试、RTT、变量采样、外设、RTOS 和目标 UART 实时读取。
 
-> 重要：KittyLink 的多槽无线功能只存在于 `xrdap-horco-s3-radio.bin`。
-> `xrdap-horco-s3-wifi.bin` 是互斥的单机 Wi-Fi 备用镜像，不能用于一主多从网关。
+> 重要：KittyLink 的多槽无线功能只存在于 `kittylink-horco-s3-radio.bin`。
+> `kittylink-horco-s3-wifi.bin` 是互斥的单机 Wi-Fi 备用镜像，不能用于一主多从网关。
+
+## 技术来源与组成
+
+KittyLink 建立在 XR-DAP 开源生态的 CMSIS-DAP、SWD、RadioLink 等基础实现之上，并使用
+`third_party/xrdap-core` 与 `host/xrdap` 作为上游依赖。上游代码保留原名称、许可证和来源说明。
+
+在这些基础能力之上，KittyLink 实现了面向多主机共享探针的资源管理层：
+
+- 一个 USB 发送端服务多台电脑和多个接收端槽位。
+- 客户端认证、独占活动租约、FIFO 排队和自动交接。
+- KLY1 TCP 网关协议、公平调度和局域网重连。
+- 本机 `127.0.0.1` 直连、本地 CMSIS-DAP TCP 探针桥和物理探针托管。
+- 按槽位访问目标 UART、虚拟 COM、Raw UART TCP 和 Agent 串口 MCP。
+
+KittyLink 自己的网关、固件产物、插件资源和用户文档统一使用 `kittylink-*` 命名。
 
 ## 工作原理
 
@@ -19,7 +34,7 @@ KittyLink 是一套基于 **Horco DAP_HS ESP32-S3** 的一主多从无线调试�
 目标板 A ◄── SWD/UART ── 接收端 A ──┐
 目标板 B ◄── SWD/UART ── 接收端 B ──┼── 发送端（插在电脑 A USB）
 目标板 C ◄── SWD/UART ── 接收端 C ──┘            │
-                                                 │ xrdap-gateway
+                                                 │ kittylink-gateway
                                                  │ TCP 8765（局域网）
                               ┌──────────────────┴──────────────────┐
                               │                                     │
@@ -39,7 +54,7 @@ KittyLink 是一套基于 **Horco DAP_HS ESP32-S3** 的一主多从无线调试�
 - Horco DAP_HS 真实引脚和分体式 SWDIO 方向控制。
 - 8 槽 RadioLink 配对、别名、在线扫描、清除和掉线刷新。
 - `0x87` 多槽 Hub：每个槽位保留独立 DAP 会话、SWD 时钟和远端状态。
-- `xrdap-gateway`：独占发送端 USB，提供 TCP 网关、认证令牌、槽位租约和公平调度。
+- `kittylink-gateway`：独占发送端 USB，提供 TCP 网关、认证令牌、槽位租约和公平调度。
 - 同槽位 FIFO 排队与自动交接：A 正在烧录时 B、C 可以排队，A 让出后 B 接入，B 让出后 C 接入。
 - EmberProbe 虚拟 CMSIS-DAP TCP 探针：复用原版 OpenOCD、烧录、调试、RTT、采样、外设和 RTOS 功能。
 - `0x88` 目标 UART：按槽位访问接收端 UART1（TX GPIO42 / RX GPIO41），支持参数配置和双向读写。
@@ -97,7 +112,7 @@ GND                      -> 目标 GND
 发送端和所有接收端都烧录同一份 Radio 镜像：
 
 ```text
-firmware/bin/xrdap-horco-s3-radio.bin
+firmware/bin/kittylink-horco-s3-radio.bin
 ```
 
 这是合并镜像，包含 bootloader、分区表和应用，烧录地址必须是 `0x0`。
@@ -107,7 +122,7 @@ firmware/bin/xrdap-horco-s3-radio.bin
 1. 让开发板进入下载模式：按住 K-A / GPIO0 上电，或使用 Horco 板原有的下载流程。
 2. 打开 Flash Download Tool，选择 ESP32-S3。
 3. 选择开发板对应的 COM 口，波特率可选 `460800` 或 `115200`。
-4. 添加 `xrdap-horco-s3-radio.bin`，地址填写 `0x0`。
+4. 添加 `kittylink-horco-s3-radio.bin`，地址填写 `0x0`。
 5. **勾选该文件前面的复选框**。
 6. 点击 `START`，等待工具显示 `FINISH`。
 7. 复位开发板，退出下载模式。
@@ -117,14 +132,14 @@ firmware/bin/xrdap-horco-s3-radio.bin
 ```powershell
 python -m esptool --chip esp32s3 -b 460800 `
   --before default_reset --after hard_reset write_flash `
-  0x0 firmware\bin\xrdap-horco-s3-radio.bin
+  0x0 firmware\bin\kittylink-horco-s3-radio.bin
 ```
 
 如果端口不是自动识别，增加 `-p COM5`：
 
 ```powershell
 python -m esptool --chip esp32s3 -p COM5 -b 460800 `
-  write_flash 0x0 firmware\bin\xrdap-horco-s3-radio.bin
+  write_flash 0x0 firmware\bin\kittylink-horco-s3-radio.bin
 ```
 
 ### 校验固件
@@ -132,11 +147,11 @@ python -m esptool --chip esp32s3 -p COM5 -b 460800 `
 烧录前可和仓库根目录的 `SHA256SUMS` 对比：
 
 ```powershell
-Get-FileHash firmware\bin\xrdap-horco-s3-radio.bin -Algorithm SHA256
-Get-FileHash host\bin\xrdap-gateway.exe -Algorithm SHA256
+Get-FileHash firmware\bin\kittylink-horco-s3-radio.bin -Algorithm SHA256
+Get-FileHash host\bin\kittylink-gateway.exe -Algorithm SHA256
 ```
 
-> 不要把 `xrdap-horco-s3-wifi.bin` 当成 KittyLink 多槽镜像。Wi-Fi 镜像是独立备用模式，
+> 不要把 `kittylink-horco-s3-wifi.bin` 当成 KittyLink 多槽镜像。Wi-Fi 镜像是独立备用模式，
 > 烧录后 0x87 Hub 和 KittyLink 网关不可用，需要重新烧回 Radio 镜像。
 
 ## 第二步：在电脑 A、B、C 安装 EmberProbe
@@ -144,13 +159,13 @@ Get-FileHash host\bin\xrdap-gateway.exe -Algorithm SHA256
 三台电脑都需要安装带 KittyLink 适配的 EmberProbe 插件。当前发布包为：
 
 ```text
-KittyLink-EmberProbe-0.9.15-win32-x64.vsix
+KittyLink-EmberProbe-0.9.16-win32-x64.vsix
 ```
 
 在 VS Code 中安装：
 
 ```powershell
-code --install-extension KittyLink-EmberProbe-0.9.15-win32-x64.vsix
+code --install-extension KittyLink-EmberProbe-0.9.16-win32-x64.vsix
 ```
 
 也可以在 VS Code 扩展面板中使用“从 VSIX 安装”，然后重载窗口。
@@ -160,7 +175,7 @@ KittyLink 虚拟探针走 OpenOCD 的 CMSIS-DAP TCP 路径，`probe-rs` 和 `Nea
 
 ## 第三步：配置电脑 A（发送端）
 
-电脑 A 是唯一连接发送端 USB 的电脑，也是唯一运行 `xrdap-gateway` 的电脑。
+电脑 A 是唯一连接发送端 USB 的电脑，也是唯一运行 `kittylink-gateway` 的电脑。
 
 ### 1. 连接发送端
 
@@ -169,14 +184,14 @@ KittyLink 虚拟探针走 OpenOCD 的 CMSIS-DAP TCP 路径，`probe-rs` 和 `Nea
 如果电脑 A 同时连接了多块探针，可以在启动网关时选择发送端 USB 序列号，或者使用命令行：
 
 ```powershell
-.\host\bin\xrdap-gateway.exe --serial <发送端序列号> --listen 0.0.0.0:8765
+.\host\bin\kittylink-gateway.exe --serial <发送端序列号> --listen 0.0.0.0:8765
 ```
 
 ### 2. 启动网关
 
 在电脑 A 的 EmberProbe 侧栏打开 **KittyLink** 卡片，点击“启动网关”。
 
-插件会自动启动随扩展打包的 `xrdap-gateway.exe`，并显示：
+插件会自动启动随扩展打包的 `kittylink-gateway.exe`，并显示：
 
 - 本机监听地址，例如 `0.0.0.0:8765`。
 - 电脑 B/C 应填写的局域网地址，例如 `192.168.1.20:8765`。
@@ -185,13 +200,13 @@ KittyLink 虚拟探针走 OpenOCD 的 CMSIS-DAP TCP 路径，`probe-rs` 和 `Nea
 也可以手动启动：
 
 ```powershell
-.\host\bin\xrdap-gateway.exe --listen 0.0.0.0:8765
+.\host\bin\kittylink-gateway.exe --listen 0.0.0.0:8765
 ```
 
 固定配对码：
 
 ```powershell
-.\host\bin\xrdap-gateway.exe --fixed-pair-code 123456 --listen 0.0.0.0:8765
+.\host\bin\kittylink-gateway.exe --fixed-pair-code 123456 --listen 0.0.0.0:8765
 ```
 
 在插件里设置固定配对码后，需要重启网关才会生效。
@@ -199,7 +214,7 @@ KittyLink 虚拟探针走 OpenOCD 的 CMSIS-DAP TCP 路径，`probe-rs` 和 `Nea
 > `0.0.0.0:8765` 是电脑 A 的监听地址，不是电脑 B/C 的连接地址。
 > 电脑 B/C 必须填写电脑 A 的实际局域网 IP，例如 `192.168.1.20:8765`。
 
-如果电脑 B/C 连不上，检查 Windows 防火墙是否允许 `xrdap-gateway.exe` 的 TCP `8765` 入站，
+如果电脑 B/C 连不上，检查 Windows 防火墙是否允许 `kittylink-gateway.exe` 的 TCP `8765` 入站，
 并确认三台电脑在同一个网段。
 
 ### 3. 添加和配对接收端
@@ -229,7 +244,7 @@ KittyLink 虚拟探针走 OpenOCD 的 CMSIS-DAP TCP 路径，`probe-rs` 和 `Nea
 
 ## 第四步：配置电脑 B、C（远程客户端）
 
-电脑 B、C 不需要连接发送端 USB，也不需要运行 `xrdap-gateway.exe`。
+电脑 B、C 不需要连接发送端 USB，也不需要运行 `kittylink-gateway.exe`。
 
 ### 1. 登录网关
 
@@ -374,7 +389,7 @@ A 完成烧录后点击已连接槽位即可让出，B 会自动接入，之后 
 
 | 现象 | 检查项 |
 | --- | --- |
-| 网关报 `0x87 Hub` 不支持 | 发送端或接收端刷了旧固件，或者刷成了 Wi-Fi 镜像。发送端和所有接收端都必须刷 `xrdap-horco-s3-radio.bin` |
+| 网关报 `0x87 Hub` 不支持 | 发送端或接收端刷了旧固件，或者刷成了 Wi-Fi 镜像。发送端和所有接收端都必须刷 `kittylink-horco-s3-radio.bin` |
 | 网关输出 `Target UART over KittyLink: unavailable` | 发送端/接收端固件不是当前 Radio 版本；确认两端都更新到了包含 `0x88` 的固件 |
 | 电脑 B/C 输入 `0.0.0.0:8765` 没反应 | `0.0.0.0` 只是电脑 A 的监听地址；改填电脑 A 的局域网 IP；检查防火墙 TCP 8765 |
 | 接收端一直离线/状态未知 | 检查接收端供电、是否已配对、是否被其他电脑占用、距离和天线；点击刷新槽位 |
@@ -404,7 +419,7 @@ A 完成烧录后点击已连接槽位即可让出，B 会自动接入，之后 
 | `firmware/common`, `firmware/tests` | 固件公共代码和宿主单元测试 |
 | `third_party/xrdap-core` | 多槽 RadioLink、0x87 Hub、0x88 UART、采样与厂商协议 |
 | `third_party/libxr` | 固件依赖（含 ESP-IDF 5.5.6 GDMA 兼容修复） |
-| `host/xrdap-gateway` | 电脑 A 的 USB→LAN 网关 |
+| `host/kittylink-gateway` | 电脑 A 的 USB→LAN 网关 |
 | `host/xrdap` | 网关使用的主机协议库 |
 | `firmware/bin` | 已编译的 Radio / Wi-Fi 合并镜像 |
 | `host/bin` | Windows x64 网关程序 |
@@ -429,8 +444,8 @@ A 完成烧录后点击已连接槽位即可让出，B 会自动接入，之后 
 
 ```powershell
 cd host
-cargo test -p xrdap-gateway
-cargo build --release -p xrdap-gateway
+cargo test -p kittylink-gateway
+cargo build --release -p kittylink-gateway
 ```
 
 构建固件：

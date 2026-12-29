@@ -395,6 +395,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "kittylink-gateway"
+version = "0.7.1"
+dependencies = [
+ "clap",
+ "ctrlc",
+ "getrandom",
+ "serde",
+ "serde_json",
+ "sha2",
+ "xrdap",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1049,19 +1062,6 @@ dependencies = [
  "object",
  "serialport",
  "xrdap-sim",
-]
-
-[[package]]
-name = "xrdap-gateway"
-version = "0.7.1"
-dependencies = [
- "clap",
- "ctrlc",
- "getrandom",
- "serde",
- "serde_json",
- "sha2",
- "xrdap",
 ]
 
 [[package]]

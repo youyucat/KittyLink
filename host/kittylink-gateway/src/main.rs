@@ -6,14 +6,14 @@ use std::time::Duration;
 
 use clap::Parser;
 use xrdap::raw::transport::usb::UsbTransport;
-use xrdap_gateway::auth::AuthStore;
-use xrdap_gateway::core::spawn_core;
-use xrdap_gateway::hub::HubClient;
-use xrdap_gateway::server::{serve, SharedState};
+use kittylink_gateway::auth::AuthStore;
+use kittylink_gateway::core::spawn_core;
+use kittylink_gateway::hub::HubClient;
+use kittylink_gateway::server::{serve, SharedState};
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "xrdap-gateway",
+    name = "kittylink-gateway",
     about = "KittyLink multi-client wireless debug gateway"
 )]
 struct Args {
@@ -56,7 +56,7 @@ struct Args {
 
 fn main() {
     if let Err(error) = run(Args::parse()) {
-        eprintln!("xrdap-gateway: {error}");
+        eprintln!("kittylink-gateway: {error}");
         std::process::exit(1);
     }
 }

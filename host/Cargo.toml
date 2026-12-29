@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["xrdap", "xrdap-gateway", "xrdap-sim"]
+members = ["xrdap", "kittylink-gateway", "xrdap-sim"]
 
 [workspace.package]
 version = "0.7.1"

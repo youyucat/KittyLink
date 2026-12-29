@@ -33,8 +33,8 @@ try {
 
     $BinDir = Join-Path $RepoRoot "firmware\bin"
     New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
-    Copy-Item build-radio\merged-binary.bin (Join-Path $BinDir "xrdap-horco-s3-radio.bin") -Force
-    Copy-Item build-wifi\merged-binary.bin (Join-Path $BinDir "xrdap-horco-s3-wifi.bin") -Force
+    Copy-Item build-radio\merged-binary.bin (Join-Path $BinDir "kittylink-horco-s3-radio.bin") -Force
+    Copy-Item build-wifi\merged-binary.bin (Join-Path $BinDir "kittylink-horco-s3-wifi.bin") -Force
 } finally {
     Pop-Location
 }

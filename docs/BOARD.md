@@ -31,7 +31,7 @@ GPIO35 不可配置为输出，GPIO47 不承担回读。方向切换时必须保
 
 RadioLink 与探针 Wi-Fi STA 共用同一射频硬件，因此作为互斥备用模式分别编译：
 
-- `firmware/bin/xrdap-horco-s3-radio.bin`：多主机网关、多槽 RadioLink。
-- `firmware/bin/xrdap-horco-s3-wifi.bin`：单机 Wi-Fi 备用镜像，不与 RadioLink 同时运行。
+- `firmware/bin/kittylink-horco-s3-radio.bin`：多主机网关、多槽 RadioLink。
+- `firmware/bin/kittylink-horco-s3-wifi.bin`：单机 Wi-Fi 备用镜像，不与 RadioLink 同时运行。
 
 切换备用模式时重新烧写对应镜像；不要在设备运行期间同时启用两套 2.4 GHz 协议。

@@ -5,7 +5,7 @@
 # Unit tests that run on a PC: only the pure logic without ESP-IDF is compiled (console,
 # 0x86, TCP framing, status light inputs, serial multiplexing).
 cmake_minimum_required(VERSION 3.16)
-project(xrdap_esp_tests CXX)
+project(kittylink_firmware_tests CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -61,8 +61,8 @@ set(XRDAP_ESP_TEST_SOURCES
 if(NOT WIN32)
   list(APPEND XRDAP_ESP_TEST_SOURCES test_wifi_posted.cpp test_serial_mux.cpp)
 endif()
-add_executable(xrdap_esp_tests ${XRDAP_ESP_TEST_SOURCES})
-target_include_directories(xrdap_esp_tests PRIVATE
+add_executable(kittylink_firmware_tests ${XRDAP_ESP_TEST_SOURCES})
+target_include_directories(kittylink_firmware_tests PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}
     ${COMMON}/console
     ${COMMON}/net
@@ -73,28 +73,28 @@ target_include_directories(xrdap_esp_tests PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}/freertos/freertos
     ${CORE}
     ${LIBXR_DAP_DIRS})
-target_link_libraries(xrdap_esp_tests PRIVATE xr)
+target_link_libraries(kittylink_firmware_tests PRIVATE xr)
 if(MSVC)
-  target_compile_options(xrdap_esp_tests PRIVATE /utf-8 /W4 /WX /wd4127 /wd4244 /wd4324)
+  target_compile_options(kittylink_firmware_tests PRIVATE /utf-8 /W4 /WX /wd4127 /wd4244 /wd4324)
 else()
-  target_compile_options(xrdap_esp_tests PRIVATE -Wall -Wextra -Werror)
+  target_compile_options(kittylink_firmware_tests PRIVATE -Wall -Wextra -Werror)
 endif()
 
 enable_testing()
-add_test(NAME xrdap_esp_tests COMMAND xrdap_esp_tests)
+add_test(NAME kittylink_firmware_tests COMMAND kittylink_firmware_tests)
 
-add_executable(xrdap_horco_board_tests
+add_executable(kittylink_horco_board_tests
     main.cpp
     test_horco_board.cpp
     test_horco_radio_store.cpp
 )
-target_compile_definitions(xrdap_horco_board_tests PRIVATE
+target_compile_definitions(kittylink_horco_board_tests PRIVATE
     CONFIG_IDF_TARGET_ESP32S3=1
     CONFIG_XRDAP_BOARD_HORCO_S3=1
     CONFIG_XRDAP_MODE_RADIO=1
     CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ=240
 )
-target_include_directories(xrdap_horco_board_tests PRIVATE
+target_include_directories(kittylink_horco_board_tests PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}
     ${CMAKE_CURRENT_LIST_DIR}/../esp32sx/main
     ${COMMON}/probe
@@ -102,28 +102,28 @@ target_include_directories(xrdap_horco_board_tests PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}/freertos/freertos
     ${CORE}
 )
-target_compile_options(xrdap_horco_board_tests PRIVATE
+target_compile_options(kittylink_horco_board_tests PRIVATE
     $<$<CXX_COMPILER_ID:MSVC>:/utf-8 /W4 /WX /wd4127 /wd4244 /wd4324>
     $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Werror>
 )
-add_test(NAME xrdap_horco_board_tests COMMAND xrdap_horco_board_tests)
+add_test(NAME kittylink_horco_board_tests COMMAND kittylink_horco_board_tests)
 
 if(UNIX)
-  add_executable(xrdap_socket_tests test_socket_io.cpp)
-  target_include_directories(xrdap_socket_tests PRIVATE
+  add_executable(kittylink_socket_tests test_socket_io.cpp)
+  target_include_directories(kittylink_socket_tests PRIVATE
       "${CMAKE_CURRENT_LIST_DIR}/posix" "${COMMON}/net")
-  target_compile_options(xrdap_socket_tests PRIVATE -Wall -Wextra -Werror)
-  add_test(NAME xrdap_socket_tests COMMAND xrdap_socket_tests)
-  set_tests_properties(xrdap_socket_tests PROPERTIES TIMEOUT 15)
+  target_compile_options(kittylink_socket_tests PRIVATE -Wall -Wextra -Werror)
+  add_test(NAME kittylink_socket_tests COMMAND kittylink_socket_tests)
+  set_tests_properties(kittylink_socket_tests PROPERTIES TIMEOUT 15)
 
-  add_executable(xrdap_uart_tcp_tests test_uart_tcp.cpp)
-  target_include_directories(xrdap_uart_tcp_tests PRIVATE
+  add_executable(kittylink_uart_tcp_tests test_uart_tcp.cpp)
+  target_include_directories(kittylink_uart_tcp_tests PRIVATE
       "${CMAKE_CURRENT_LIST_DIR}/posix"
       "${COMMON}/net"
       "${COMMON}/serial"
       "${CORE}")
-  target_link_libraries(xrdap_uart_tcp_tests PRIVATE xr pthread)
-  target_compile_options(xrdap_uart_tcp_tests PRIVATE -Wall -Wextra -Werror)
-  add_test(NAME xrdap_uart_tcp_tests COMMAND xrdap_uart_tcp_tests)
-  set_tests_properties(xrdap_uart_tcp_tests PROPERTIES TIMEOUT 15)
+  target_link_libraries(kittylink_uart_tcp_tests PRIVATE xr pthread)
+  target_compile_options(kittylink_uart_tcp_tests PRIVATE -Wall -Wextra -Werror)
+  add_test(NAME kittylink_uart_tcp_tests COMMAND kittylink_uart_tcp_tests)
+  set_tests_properties(kittylink_uart_tcp_tests PROPERTIES TIMEOUT 15)
 endif()

@@ -22,3 +22,11 @@
   5.5.x releases.
 
 Both third-party trees retain their original licenses.
+
+## XRDAP host library
+
+- Path in KittyLink: `host/xrdap`
+- Upstream: `https://github.com/Jiu-xiao/XRDAP-Host`
+- Role: USB/control/sampling protocol library used by KittyLink and its own gateway.
+- KittyLink-owned code lives separately in `host/kittylink-gateway` and uses the upstream
+  crate name `xrdap` without renaming the dependency.

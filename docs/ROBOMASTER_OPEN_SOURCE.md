@@ -38,6 +38,21 @@ KittyLink 不是把一块发送端复制成多块独立探针。发送端只有�
 转发资源，因此多电脑并行属于**槽位隔离、命令级公平分时**：不同电脑可以操作不同接收端，
 同一接收端同一时间只允许一台电脑实际占用，但其他电脑可以进入 FIFO 队列等待交接。
 
+## 技术来源与组成
+
+KittyLink 使用 XR-DAP 开源生态的 CMSIS-DAP、SWD、RadioLink 等基础实现，并复用
+`third_party/xrdap-core` 与 `host/xrdap` 作为上游依赖：
+
+| 层次 | 来源 | 作用 |
+| --- | --- | --- |
+| 上游探针基础 | `third_party/xrdap-core` 等 XR-DAP 开源代码 | CMSIS-DAP、SWD、RadioLink、多槽会话、采样和厂商命令基础 |
+| 上游主机库 | `host/xrdap` | USB 访问、控制命令、采样和主机侧协议 |
+| KittyLink 资源层 | KittyLink 自有代码 | KLY1 网关、认证、独占租约、FIFO 队列、公平调度和自动交接 |
+| KittyLink 接入层 | KittyLink 与 EmberProbe 适配 | 局域网连接、虚拟 CMSIS-DAP TCP、目标 UART、虚拟 COM 和 Agent MCP |
+
+上游代码保留原名称、许可证和来源说明；KittyLink 自己的网关、固件文件、插件资源和面向
+用户的文档统一使用 `kittylink-*` 名称。
+
 ## RoboMaster 场景价值
 
 RoboMaster 机器人通常包含底盘、云台、发射机构、裁判系统接口、超级电容、传感器和视觉协处理器
@@ -80,7 +95,7 @@ flowchart LR
     end
 
     TX["发送端<br/>USB 连接电脑 A"]
-    GW["xrdap-gateway<br/>认证、租约、公平调度"]
+    GW["kittylink-gateway<br/>认证、租约、公平调度"]
     PA["电脑 A<br/>本机回环"]
     PB["电脑 B<br/>局域网客户端"]
     PC["电脑 C<br/>局域网客户端"]
@@ -100,7 +115,7 @@ flowchart LR
 EmberProbe / OpenOCD
   -> 本地 CMSIS-DAP TCP 桥
   -> KittyLink KLY1 TCP 帧
-  -> xrdap-gateway
+  -> kittylink-gateway
   -> USB DAP 0x87 Hub 命令
   -> 发送端 HubHost[slot]
   -> 2.4 GHz RadioLink
@@ -190,11 +205,11 @@ GND                       -> 目标 GND
 
 ### 固件
 
-- `firmware/bin/xrdap-horco-s3-radio.bin`
+- `firmware/bin/kittylink-horco-s3-radio.bin`
   - 多槽 RadioLink 镜像。
   - 发送端和所有接收端都必须烧录这一份镜像。
   - 已包含 bootloader、分区表和应用，烧录地址为 `0x0`。
-- `firmware/bin/xrdap-horco-s3-wifi.bin`
+- `firmware/bin/kittylink-horco-s3-wifi.bin`
   - 互斥的单机 Wi-Fi 备用镜像。
   - 不包含 KittyLink 多槽 Hub，不能用于本文的一主多从模式。
 
@@ -202,7 +217,7 @@ RadioLink 与 Wi-Fi 共用 ESP32-S3 的同一套 2.4 GHz 射频硬件，因此�
 
 ### 上位机与插件
 
-- `host/xrdap-gateway`
+- `host/kittylink-gateway`
   - Rust 实现的 USB 到局域网网关。
   - 负责认证、令牌、槽位租约、DAP/UART 转发和公平调度。
 - EmberProbe 适配版本
@@ -219,7 +234,7 @@ RadioLink 与 Wi-Fi 共用 ESP32-S3 的同一套 2.4 GHz 射频硬件，因此�
 发送端和所有接收端都烧录：
 
 ```text
-firmware/bin/xrdap-horco-s3-radio.bin
+firmware/bin/kittylink-horco-s3-radio.bin
 ```
 
 使用 Flash Download Tool 时，文件地址填写 `0x0` 并勾选该文件。使用 `esptool` 时：
@@ -227,7 +242,7 @@ firmware/bin/xrdap-horco-s3-radio.bin
 ```powershell
 python -m esptool --chip esp32s3 -p COM5 -b 460800 `
   --before default_reset --after hard_reset write_flash `
-  0x0 firmware\bin\xrdap-horco-s3-radio.bin
+  0x0 firmware\bin\kittylink-horco-s3-radio.bin
 ```
 
 ### 2. 安装 EmberProbe
@@ -236,7 +251,7 @@ python -m esptool --chip esp32s3 -p COM5 -b 460800 `
 “MCU 配置 → 硬件后端”选择 **OpenOCD**。
 
 ```powershell
-code --install-extension KittyLink-EmberProbe-0.9.15-win32-x64.vsix
+code --install-extension KittyLink-EmberProbe-0.9.16-win32-x64.vsix
 ```
 
 ### 3. 配置电脑 A 的发送端网关
@@ -372,7 +387,7 @@ GDB/RTT 长时间运行、UART 长时间日志和多电脑同时访问仍需结�
 
 ```powershell
 cd host
-cargo test -p xrdap-gateway
+cargo test -p kittylink-gateway
 ```
 
 运行 KittyLink 固件宿主测试：
@@ -392,7 +407,7 @@ ctest --test-dir build-tests -C Release --output-on-failure
 | `firmware/tests` | 固件宿主单元测试 |
 | `third_party/xrdap-core` | 多槽 RadioLink、0x87 Hub、0x88 UART 和采样协议 |
 | `third_party/libxr` | 固件依赖 |
-| `host/xrdap-gateway` | USB 到局域网网关 |
+| `host/kittylink-gateway` | USB 到局域网网关 |
 | `host/xrdap` | 主机协议库 |
 | `firmware/bin` | 已编译合并镜像 |
 | `host/bin` | Windows x64 网关程序 |

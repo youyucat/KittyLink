@@ -10,14 +10,14 @@ use xrdap::raw::control::{
     STATUS_OK,
 };
 use xrdap::raw::transport::Transport;
-use xrdap_gateway::auth::AuthStore;
-use xrdap_gateway::core::spawn_core;
-use xrdap_gateway::protocol::{
+use kittylink_gateway::auth::AuthStore;
+use kittylink_gateway::core::spawn_core;
+use kittylink_gateway::protocol::{
     read_frame, write_frame, FrameType, HelloRequest, HelloResponse, LeaseRequest, LeaseResponse,
     ManageRequest, ManageResponse, PingResponse, SlotInfo, SlotsResponse, UART_STATUS_OK,
     UART_STATUS_WAIT,
 };
-use xrdap_gateway::server::{serve, SharedState};
+use kittylink_gateway::server::{serve, SharedState};
 
 #[derive(Default)]
 struct FakeState {
