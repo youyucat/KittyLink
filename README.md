@@ -46,6 +46,7 @@ KittyLink 是一套基于 Horco DAP_HS ESP32-S3 的“一主多从”USB / 局�
 | `host/bin` | Windows x64 网关可执行文件 |
 | `scripts` | 固件和网关构建脚本 |
 | `docs` | 硬件、架构、协议与烧录说明 |
+| `docs/COMPATIBILITY.md` | EmberProbe 功能兼容性与未适配范围 |
 
 ## 工作方式
 
