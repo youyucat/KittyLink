@@ -44,6 +44,16 @@ void DapVendor::SetAuxCommand(uint8_t cmd, uint32_t feature, ExtraHandler handle
   aux_ctx_ = ctx;
 }
 
+void DapVendor::SetAux2Command(uint8_t cmd, uint32_t feature, ExtraHandler handler,
+                               void* ctx, ExtraLength length)
+{
+  aux2_length_ = length;
+  aux2_cmd_ = cmd;
+  aux2_feature_ = feature;
+  aux2_handler_ = handler;
+  aux2_ctx_ = ctx;
+}
+
 // 发起采样的会话结束时返回 false，采样随即停止。执行上下文调用。
 // Returns false once the session that started sampling has ended, which stops sampling.
 // Called in the execution context.
@@ -197,6 +207,10 @@ bool DapVendor::RequestLength(const uint8_t* req, uint16_t avail, uint16_t& len)
   {
     return aux_length_ != nullptr && aux_length_(req, avail, len);
   }
+  if (aux2_handler_ != nullptr && cmd == aux2_cmd_)
+  {
+    return aux2_length_ != nullptr && aux2_length_(req, avail, len);
+  }
   return cmd >= kFirstCmd && cmd <= kLastCmd && Vendor::RequestLength(req, avail, len);
 }
 
@@ -204,7 +218,8 @@ bool DapVendor::IsVendor(uint8_t cmd) const
 {
   return (cmd >= kFirstCmd && cmd <= kLastCmd) ||
          (extra_handler_ != nullptr && cmd == extra_cmd_) ||
-         (aux_handler_ != nullptr && cmd == aux_cmd_);
+         (aux_handler_ != nullptr && cmd == aux_cmd_) ||
+         (aux2_handler_ != nullptr && cmd == aux2_cmd_);
 }
 
 bool DapVendor::HandleVendor(uint8_t cmd, const uint8_t* req, uint16_t len, uint8_t* resp,
@@ -228,6 +243,14 @@ bool DapVendor::HandleVendor(uint8_t cmd, const uint8_t* req, uint16_t len, uint
       return true;
     }
     return aux_handler_(aux_ctx_, req, len, resp, cap, out);
+  }
+  if (aux2_handler_ != nullptr && cmd == aux2_cmd_)
+  {
+    if (!ReserveReply(cmd, 2U, resp, cap, out))
+    {
+      return true;
+    }
+    return aux2_handler_(aux2_ctx_, req, len, resp, cap, out);
   }
   if (!ReserveReply(cmd, RequiredReply(req, len), resp, cap, out))
   {
@@ -260,7 +283,8 @@ bool DapVendor::CmdInfo(uint16_t len, uint8_t* resp, uint16_t& out)
   }
   resp[1] = kStatusOk;
   resp[2] = kVersion;
-  Put32(&resp[3], kFeatures | extra_feature_ | aux_feature_ | added_features_);
+  Put32(&resp[3], kFeatures | extra_feature_ | aux_feature_ | aux2_feature_ |
+                       added_features_);
   Put16(&resp[7], kMaxItems);
   resp[9] = kMaxDepth;
   Put32(&resp[10], kRingBytes);

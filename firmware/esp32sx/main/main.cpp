@@ -36,6 +36,7 @@
 #endif
 #if !CONFIG_XRDAP_BOARD_LITE
 #define XRDAP_SX_TARGET_UART 1
+#include "target_uart_protocol.hpp"
 #include "uart_service.hpp"
 #else
 #define XRDAP_SX_TARGET_UART 0
@@ -292,6 +293,11 @@ extern "C" void app_main(void)
         return static_cast<S3RadioLink*>(ctx)->HandleHubCommand(req, len, resp, cap, out);
       },
       &radio_link, &S3RadioLink::HubRequestLength);
+#if XRDAP_SX_TARGET_UART
+  probe.vendor.SetAux2Command(TargetUartProtocol::kCmd, TargetUartProtocol::kFeature,
+                              &TargetUartService::HandleVendorCommand, nullptr,
+                              &TargetUartService::VendorRequestLength);
+#endif
   radio_link.SetUsbPipe(
       [](void* ctx, uint8_t* out, uint16_t cap, uint16_t& len, uint32_t& epoch) -> bool
       { return static_cast<DapLink*>(ctx)->TryTakeCommand(out, cap, len, epoch); },

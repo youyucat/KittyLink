@@ -31,6 +31,13 @@ KittyLink 是一套基于 Horco DAP_HS ESP32-S3 的“一主多从”USB / 局�
   每槽独占租约、交互优先/批量防饿死调度。
 - EmberProbe 适配：连接网关后在电脑 B、C 本地启动 CMSIS-DAP TCP 桥，现有 OpenOCD、
   烧录、GDB、RTT、变量采样、外设和 RTOS 功能继续复用。
+- 目标串口：接收端 `0x88` 厂商命令按槽位访问本板 UART1（TX GPIO42 / RX GPIO41），
+  网关 KLY1 `Uart` 帧支持参数配置、双向读写和关闭；发送端仍在 `0x87` Hub 中按槽位调度。
+- 串口仲裁：同一槽位 DAP 正在烧录、调试、RTT 或采样时，UART 返回等待（`WAIT`）而不是
+  抢占或打断；不同槽位可继续并行。网关把 UART 作为批量流参与公平队列，避免被交互命令饿死。
+- 远程虚拟串口：电脑 B、C 的 EmberProbe 可一键配置 com0com 真实虚拟 COM；同时始终提供
+  本机 `127.0.0.1` UART TCP 与 Agent MCP 工具（`uart_status/read/write/configure/close`），
+  无驱动时也能实时读取目标日志。
 
 ## 目录
 
@@ -106,6 +113,16 @@ EmberProbe 侧栏提供独立的“调试器配置”和 KittyLink 操作卡片�
 
 随后按 EmberProbe 原有流程选择目标 MCU 并烧录、调试或采集 RTT/变量。
 
+目标 UART / Agent 串口：
+
+1. 电脑 B、C 连接 KittyLink 槽位后，侧栏“目标串口 / Agent COM”会显示状态。
+2. 点击“安装/配置虚拟串口”会下载官方签名的 com0com 3.0.0.0，弹出一次 Windows UAC，
+   创建一对虚拟 COM；Agent 使用面板显示的 COM 口，插件内部桥接另一端。
+3. 未安装驱动时，面板仍会显示 `127.0.0.1:<端口>` Raw UART TCP 地址，Agent 可直接调用
+   `uart_read/uart_write` MCP 工具。
+4. 默认 115200 8N1；点击“配置串口”或调用 `uart_configure` 可改为其他波特率与校验参数。
+   烧录/调试/RTT/采样期间串口自动进入“等待探针空闲”，不会打断当前操作。
+
 ## 构建
 
 需要 ESP-IDF 5.5.6 和 Rust 1.85 或更新版本。
@@ -131,6 +148,7 @@ cargo build --release -p xrdap-gateway
 - `xrdap-core` Windows 可运行的 211 个协议/无线电/厂商扩展用例。
 - 网关认证、一次性配对码、持久令牌、独占租约、TCP 端到端转发和调度公平性。
 - EmberProbe 的虚拟探针、OpenOCD CMSIS-DAP TCP 参数与本地桥测试。
+- 网关 UART `WAIT` 门控、跨槽位独立 UART/DAP、`0x88` 请求长度与接收端路由单元测试。
 
 真实硬件上的无线距离、板间吞吐、目标 Flash/GDB/RTT 和长时间稳定性仍需使用实物验收。
 自动测试和交叉编译不能替代这一步。

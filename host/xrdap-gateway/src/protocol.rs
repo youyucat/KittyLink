@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 pub const MAGIC: [u8; 4] = *b"KLY1";
 pub const MAX_FRAME_PAYLOAD: usize = 64 * 1024;
 pub const PROTOCOL_VERSION: u8 = 1;
+pub const UART_STATUS_OK: u8 = 0;
+pub const UART_STATUS_WAIT: u8 = 1;
+pub const UART_STATUS_ERROR: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -16,6 +19,7 @@ pub enum FrameType {
     Dap = 0x05,
     Ping = 0x06,
     Manage = 0x07,
+    Uart = 0x08,
     HelloResponse = 0x81,
     LeaseResponse = 0x82,
     ReleaseResponse = 0x83,
@@ -23,6 +27,7 @@ pub enum FrameType {
     DapResponse = 0x85,
     PingResponse = 0x86,
     ManageResponse = 0x87,
+    UartResponse = 0x88,
 }
 
 impl FrameType {
@@ -35,6 +40,7 @@ impl FrameType {
             0x05 => Ok(Self::Dap),
             0x06 => Ok(Self::Ping),
             0x07 => Ok(Self::Manage),
+            0x08 => Ok(Self::Uart),
             0x81 => Ok(Self::HelloResponse),
             0x82 => Ok(Self::LeaseResponse),
             0x83 => Ok(Self::ReleaseResponse),
@@ -42,6 +48,7 @@ impl FrameType {
             0x85 => Ok(Self::DapResponse),
             0x86 => Ok(Self::PingResponse),
             0x87 => Ok(Self::ManageResponse),
+            0x88 => Ok(Self::UartResponse),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unknown KittyLink frame type 0x{value:02X}"),
@@ -197,6 +204,8 @@ pub struct ManageResponse {
 pub struct PingResponse {
     pub ok: bool,
     pub version: u8,
+    #[serde(default)]
+    pub uart: bool,
 }
 
 pub fn json_frame<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {

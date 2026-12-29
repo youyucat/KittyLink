@@ -73,6 +73,11 @@ class DapVendor
   void SetAuxCommand(uint8_t cmd, uint32_t feature, ExtraHandler handler, void* ctx,
                      ExtraLength length);
 
+  /// @brief 挂第三条附加命令（例如 0x88 目标串口）/ Attach a third extra command (e.g.
+  ///        0x88 target UART).
+  void SetAux2Command(uint8_t cmd, uint32_t feature, ExtraHandler handler, void* ctx,
+                      ExtraLength length);
+
   /// @brief 设置 USB 复位计数来源：连接在 USB 上时计数变了，连接和采样作废 / Set the USB
   ///        reset-count source: when the connection is on USB and the count changes, the
   ///        connection and sampling lapse.
@@ -221,6 +226,11 @@ class DapVendor
   ExtraHandler aux_handler_ = nullptr;
   ExtraLength aux_length_ = nullptr;
   void* aux_ctx_ = nullptr;
+  uint8_t aux2_cmd_ = 0U;
+  uint32_t aux2_feature_ = 0U;
+  ExtraHandler aux2_handler_ = nullptr;
+  ExtraLength aux2_length_ = nullptr;
+  void* aux2_ctx_ = nullptr;
 
  public:
   /// @brief 处理一条命令 / Handle one command.

@@ -16,6 +16,14 @@ a different receiver slot.
   per-slot exclusive leases, TCP binary transport, and adaptive interactive-first scheduling.
 - EmberProbe integration through a localhost CMSIS-DAP TCP bridge, preserving OpenOCD,
   flashing, GDB, RTT, variable sampling, peripherals, and RTOS views.
+- Per-slot target UART: receiver vendor command `0x88` accesses UART1 (TX GPIO42 / RX GPIO41),
+  and the gateway exposes KLY1 `Uart` frames for configuration and bidirectional exchange.
+- UART arbitration: a slot returns `WAIT` while its DAP path is flashing, debugging, running
+  RTT or sampling instead of interrupting it; other slots stay independent. UART polls use the
+  gateway fair queue so interactive DAP traffic cannot starve them.
+- Remote virtual COM: EmberProbe on PCs B/C can install/configure a signed com0com pair and
+  always provides a localhost raw UART TCP endpoint plus Agent MCP tools
+  (`uart_status/read/write/configure/close`) when no driver is installed.
 
 ## Layout
 
@@ -49,6 +57,15 @@ EmberProbe, enter computer A's address, pairing code on first use, and choose a 
 slot. Existing EmberProbe flashing, debug, RTT, live-variable, peripheral, and RTOS flows
 then operate normally.
 
+Target UART / Agent COM:
+
+1. After connecting a KittyLink slot on PC B or C, open the “Target UART / Agent COM” card.
+2. “Install / configure virtual COM” downloads signed com0com 3.0.0.0, asks for UAC once,
+   and creates a COM pair for the Agent and the extension's internal bridge.
+3. Without the driver, the localhost raw UART TCP endpoint and `uart_read` / `uart_write`
+   MCP tools remain available.
+4. UART waits automatically while flashing, debugging, RTT or sampling owns the probe.
+
 ## Build
 
 ESP-IDF 5.5.6 and Rust 1.85 or newer are required.
@@ -62,7 +79,8 @@ ESP-IDF 5.5.6 and Rust 1.85 or newer are required.
 Automated verification covers complete ESP-IDF 5.5.6 firmware builds, split-pin SWD
 electrical rules, multi-slot persistence and pairing gestures, two-slot Hub interleaving,
 211 host-side radio/protocol tests, gateway authentication/leases/end-to-end forwarding/
-fairness, and EmberProbe's virtual probe plus OpenOCD CMSIS-DAP TCP path.
+fairness, UART `WAIT` gating and cross-slot independence, `0x88` receiver UART routing, and
+EmberProbe's virtual probe plus OpenOCD CMSIS-DAP TCP path.
 
 Wireless range, aggregate board-to-board throughput, real target Flash/GDB/RTT, and
 long-duration stability still require physical hardware acceptance testing.

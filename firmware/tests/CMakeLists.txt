@@ -53,6 +53,7 @@ set(XRDAP_ESP_TEST_SOURCES
     test_rmlink_led.cpp
     test_timer_deadline.cpp
     test_uart_router.cpp
+    test_target_uart_protocol.cpp
     ${COMMON}/console/console_core.cpp
     ${COMMON}/net/wifi_command.cpp
     ${COMMON}/probe/control_handler.cpp

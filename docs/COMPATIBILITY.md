@@ -18,6 +18,12 @@ KittyLink 当前完整打通的是 **OpenOCD 虚拟 CMSIS-DAP TCP 路径**，不
 - 芯片信息读取、目标控制和故障信息读取。
 - EmberProbe Agent 通过同一 OpenOCD 后端执行受确认保护的烧录与访问。
 - A/B/C 等不同电脑占用不同接收端槽位；同一槽位保持独占租约。
+- 目标 UART / 日志：0x88 按槽位读写接收端 UART1，网关 KLY1 UART 帧与插件
+  `uart_status/read/write/configure/close` MCP 工具共用同一通道。
+- 远程虚拟 COM：Windows 下可安装官方签名 com0com 3.0.0.0，生成真实 COM 端口对；
+  无驱动时仍可使用本地 Raw UART TCP 与 MCP 工具。
+- 串口与烧录/调试/RTT/采样仲裁：同一槽位有 DAP 活动时串口返回 WAIT 并退避，
+  不抢占、不打断；不同槽位互不阻塞。
 
 ## 有限制或尚未适配
 
@@ -28,8 +34,10 @@ KittyLink 当前完整打通的是 **OpenOCD 虚拟 CMSIS-DAP TCP 路径**，不
   Tcl/RTT 路径。
 - 物理 USB 探针清单和“自动检测探针”不会把 KittyLink 显示成一块 USB 调试器。
   已建立 KittyLink 连接后，操作通过虚拟探针提供器绕过物理 USB 清单。
-- Bootloader / 多镜像实验部署当前要求可验证的唯一物理 USB 序列号，尚未适配
-  KittyLink 虚拟 TCP 探针；标准单 ELF 烧录不受影响。
+- Bootloader / 多镜像部署已使用 KittyLink 的 TCP profile + endpoint 身份绑定；
+  仍需在实板完成一次最终验收。
+- 虚拟 COM 首次安装会下载签名驱动并弹出 Windows UAC；这是 Windows 对内核串口驱动的
+  系统要求，插件无法绕过。
 - Wi-Fi 备用镜像和 `0x86` Wi-Fi 配置、RadioLink 外部配置及角色/信道等底层专有设置，
   未全部放入 KittyLink 侧栏。
 - 真实目标板上的无线 Flash、GDB、RTT、吞吐和长时间稳定性仍需实物验收。

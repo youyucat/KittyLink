@@ -84,11 +84,12 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let transport = UsbTransport::open(args.serial.as_deref())?;
     let mut hub = HubClient::new(transport, timeout);
     hub.ensure_hub_support()?;
+    let uart_supported = hub.supports_uart();
     let initial_slots = hub.list_slots()?;
     let transport = hub.into_inner();
 
     let (core_tx, _core_thread) = spawn_core(transport, args.interactive_burst, timeout);
-    let shared = Arc::new(SharedState::new(auth, core_tx));
+    let shared = Arc::new(SharedState::new(auth, core_tx, uart_supported));
     let listener = TcpListener::bind(&args.listen)?;
     let endpoint = listener.local_addr()?;
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -98,6 +99,14 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!("KittyLink gateway listening on {endpoint}");
+    println!(
+        "Target UART over KittyLink: {}",
+        if uart_supported {
+            "enabled"
+        } else {
+            "unavailable (update transmitter/receiver firmware)"
+        }
+    );
     if args.no_auth {
         println!("Authentication: disabled");
     } else if args.fixed_pair_code.is_some() {

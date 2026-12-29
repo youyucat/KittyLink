@@ -19,6 +19,11 @@ pub enum Job {
         dap: Vec<u8>,
         reply: Reply<Vec<u8>>,
     },
+    Uart {
+        slot: u8,
+        request: Vec<u8>,
+        reply: Reply<Vec<u8>>,
+    },
     Close {
         slot: u8,
         reply: Reply<()>,
@@ -32,6 +37,11 @@ pub enum Job {
 pub fn forward_job(slot: u8, dap: Vec<u8>) -> (Job, Receiver<JobResult<Vec<u8>>>) {
     let (reply, receiver) = mpsc::channel();
     (Job::Forward { slot, dap, reply }, receiver)
+}
+
+pub fn uart_job(slot: u8, request: Vec<u8>) -> (Job, Receiver<JobResult<Vec<u8>>>) {
+    let (reply, receiver) = mpsc::channel();
+    (Job::Uart { slot, request, reply }, receiver)
 }
 
 pub fn slots_job() -> (Job, Receiver<JobResult<Vec<SlotInfo>>>) {
@@ -80,6 +90,13 @@ pub fn run_core<T: Transport>(
             Job::Forward { slot, dap, reply } => {
                 let _ = reply.send(hub.forward(slot, &dap).map_err(|error| error.to_string()));
             }
+            Job::Uart {
+                slot,
+                request,
+                reply,
+            } => {
+                let _ = reply.send(hub.uart(slot, &request).map_err(|error| error.to_string()));
+            }
             Job::Close { slot, reply } => {
                 let _ = reply.send(hub.close(slot).map_err(|error| error.to_string()));
             }
@@ -93,6 +110,9 @@ pub fn run_core<T: Transport>(
 fn enqueue(queue: &mut FairQueue<Job>, job: Job) {
     let class = match &job {
         Job::Forward { dap, .. } => classify_dap(dap),
+        // UART polls are continuous streams; treating them as bulk lets interactive DAP
+        // commands take priority while the fair queue still guarantees progress.
+        Job::Uart { .. } => crate::scheduler::TrafficClass::Bulk,
         Job::Slots(_) | Job::Close { .. } | Job::Manage { .. } => {
             crate::scheduler::TrafficClass::Interactive
         }

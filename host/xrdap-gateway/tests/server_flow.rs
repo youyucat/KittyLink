@@ -14,7 +14,8 @@ use xrdap_gateway::auth::AuthStore;
 use xrdap_gateway::core::spawn_core;
 use xrdap_gateway::protocol::{
     read_frame, write_frame, FrameType, HelloRequest, HelloResponse, LeaseRequest, LeaseResponse,
-    ManageRequest, ManageResponse, PingResponse, SlotInfo, SlotsResponse,
+    ManageRequest, ManageResponse, PingResponse, SlotInfo, SlotsResponse, UART_STATUS_OK,
+    UART_STATUS_WAIT,
 };
 use xrdap_gateway::server::{serve, SharedState};
 
@@ -45,7 +46,7 @@ impl Transport for FakeTransport {
         match request {
             [0x80] => {
                 let mut response = vec![0x80, 0x00, 0x02];
-                let features = 0x0F_u32 | (1 << 6) | (1 << 7) | (1 << 8);
+                let features = 0x0F_u32 | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9);
                 response.extend_from_slice(&features.to_le_bytes());
                 response.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
                 self.pending.push_back(response);
@@ -207,7 +208,7 @@ fn authenticated_clients_hold_separate_slots_and_forward_interleaved_dap() {
     let transport = FakeTransport::new(Arc::clone(&fake));
     let (core_tx, _core_thread) = spawn_core(transport, 2, Duration::from_secs(1));
     let auth = AuthStore::load(None, Some("123456"), false, None).unwrap();
-    let shared = Arc::new(SharedState::new(auth, core_tx));
+    let shared = Arc::new(SharedState::new(auth, core_tx, true));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -302,4 +303,62 @@ fn authenticated_clients_hold_separate_slots_and_forward_interleaved_dap() {
 
 fn write_vector(stream: &mut TcpStream, kind: FrameType) {
     write_frame(stream, kind, &[]).unwrap();
+}
+
+fn uart(stream: &mut TcpStream, slot: u8, request: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(1 + request.len());
+    payload.push(slot);
+    payload.extend_from_slice(request);
+    write_frame(stream, FrameType::Uart, &payload).unwrap();
+    let frame = read_frame(stream).unwrap().unwrap();
+    assert_eq!(frame.kind, FrameType::UartResponse);
+    frame.payload
+}
+
+#[test]
+fn uart_waits_for_same_slot_dap_but_runs_on_another_slot() {
+    let fake = Arc::new(Mutex::new(FakeState::default()));
+    let transport = FakeTransport::new(Arc::clone(&fake));
+    let (core_tx, _core_thread) = spawn_core(transport, 2, Duration::from_secs(1));
+    let auth = AuthStore::load(None, Some("123456"), false, None).unwrap();
+    let shared = Arc::new(SharedState::new(auth, core_tx, true));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    {
+        let shared = Arc::clone(&shared);
+        let shutdown = Arc::clone(&shutdown);
+        thread::spawn(move || serve(listener, shared, shutdown).unwrap());
+    }
+
+    let mut pc_b = TcpStream::connect(address).unwrap();
+    let paired = hello(&mut pc_b, "123456", "");
+    let token = paired.token.unwrap();
+    let mut pc_c = TcpStream::connect(address).unwrap();
+    assert!(hello(&mut pc_c, "", &token).ok);
+    assert!(lease(&mut pc_b, 0).ok);
+    assert!(lease(&mut pc_c, 1).ok);
+
+    // No DAP activity yet: UART works and carries the 0x88 payload through Hub.
+    let hello_request = [0x88, 0x00];
+    let reply = uart(&mut pc_b, 0, &hello_request);
+    assert_eq!(&reply[..4], &[UART_STATUS_OK, 0, 0, 0x88]);
+
+    // DAP on slot 0 makes a following UART poll on the same slot wait.
+    write_frame(&mut pc_b, FrameType::Dap, &[0, 0x02, 0x01]).unwrap();
+    assert_eq!(read_frame(&mut pc_b).unwrap().unwrap().kind, FrameType::DapResponse);
+    let waited = uart(&mut pc_b, 0, &hello_request);
+    assert_eq!(waited[0], UART_STATUS_WAIT);
+    assert!(u16::from_le_bytes([waited[1], waited[2]]) > 0);
+
+    // Another slot is independent: slot 1's UART is not blocked by slot 0's DAP.
+    let other = uart(&mut pc_c, 1, &hello_request);
+    assert_eq!(&other[..4], &[UART_STATUS_OK, 0, 0, 0x88]);
+
+    // Once the quiet window elapses, slot 0's UART resumes.
+    thread::sleep(Duration::from_millis(150));
+    let resumed = uart(&mut pc_b, 0, &hello_request);
+    assert_eq!(&resumed[..4], &[UART_STATUS_OK, 0, 0, 0x88]);
+
+    shutdown.store(true, Ordering::Release);
 }

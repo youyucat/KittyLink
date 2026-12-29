@@ -13,6 +13,8 @@ use crate::protocol::SlotInfo;
 
 pub const HUB_COMMAND: u8 = 0x87;
 pub const HUB_FEATURE: u32 = 1 << 8;
+pub const UART_COMMAND: u8 = 0x88;
+pub const UART_FEATURE: u32 = 1 << 9;
 const HUB_FORWARD: u8 = 1;
 const HUB_CLOSE: u8 = 2;
 const HUB_OVERHEAD: usize = 5;
@@ -49,11 +51,24 @@ impl std::error::Error for HubError {}
 pub struct HubClient<T: Transport> {
     transport: T,
     timeout: Duration,
+    features: u32,
 }
 
 impl<T: Transport> HubClient<T> {
     pub fn new(transport: T, timeout: Duration) -> Self {
-        Self { transport, timeout }
+        Self {
+            transport,
+            timeout,
+            features: 0,
+        }
+    }
+
+    pub fn features(&self) -> u32 {
+        self.features
+    }
+
+    pub fn supports_uart(&self) -> bool {
+        self.features & UART_FEATURE != 0
     }
 
     pub fn list_slots(&mut self) -> Result<Vec<SlotInfo>, HubError> {
@@ -140,6 +155,7 @@ impl<T: Transport> HubClient<T> {
             return Err(HubError::Protocol("vendor capability query failed".into()));
         }
         let features = u32::from_le_bytes(response[3..7].try_into().expect("feature bytes"));
+        self.features = features;
         if features & HUB_FEATURE == 0 {
             return Err(HubError::Unsupported(
                 "transmitter firmware does not provide the KittyLink 0x87 Hub command".into(),
@@ -170,6 +186,16 @@ impl<T: Transport> HubClient<T> {
             .recv(self.timeout)
             .map_err(|error| HubError::Transport(error.to_string()))?;
         parse_hub_response(&response, slot)
+    }
+
+    /// 通过 Hub 的独立槽位会话访问接收端目标 UART。
+    pub fn uart(&mut self, slot: u8, request: &[u8]) -> Result<Vec<u8>, HubError> {
+        if request.first() != Some(&UART_COMMAND) {
+            return Err(HubError::Protocol(
+                "target UART request must start with 0x88".into(),
+            ));
+        }
+        self.forward(slot, request)
     }
 
     pub fn close(&mut self, slot: u8) -> Result<(), HubError> {

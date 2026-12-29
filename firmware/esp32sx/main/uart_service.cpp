@@ -4,11 +4,15 @@
 #include "config.hpp"
 
 #if !CONFIG_XRDAP_BOARD_LITE
+#include <atomic>
+
 #include "esp_uart.hpp"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "probe_config.hpp"
+#include "target_uart_protocol.hpp"
 #include "target_cdc_port.hpp"
+#include "xrdap/vendor/protocol.hpp"
 #if !CONFIG_XRDAP_MODE_RADIO
 #include "uart_tcp.hpp"
 #endif
@@ -18,6 +22,43 @@ namespace XrDap
 namespace
 {
 using Router = UartRouterCore<2048U>;
+
+Router& GetRouter();
+
+std::atomic<uint32_t> g_hub_uart_last_tick{0U};
+bool g_hub_uart_active = false;
+
+uint32_t NowMs()
+{
+  return static_cast<uint32_t>(xTaskGetTickCount() * portTICK_PERIOD_MS);
+}
+
+bool HubUartRecent()
+{
+  if (!g_hub_uart_active)
+  {
+    return false;
+  }
+  const uint32_t last = g_hub_uart_last_tick.load(std::memory_order_acquire);
+  const uint32_t now = NowMs();
+  if (static_cast<int32_t>(now - last) <= 15000)
+  {
+    return true;
+  }
+  g_hub_uart_active = false;
+  return false;
+}
+
+void TouchHubUart()
+{
+  g_hub_uart_last_tick.store(NowMs(), std::memory_order_release);
+  if (!g_hub_uart_active)
+  {
+    g_hub_uart_active = true;
+    GetRouter().DiscardToExt();
+  }
+  GetRouter().SetRadioState(false, true);
+}
 
 Router& GetRouter()
 {
@@ -153,6 +194,11 @@ bool TargetUartService::ConsumeCdcTxActivity()
 }
 void TargetUartService::SetRadioState(bool use_remote, bool remote_active)
 {
+  if (HubUartRecent())
+  {
+    GetRouter().SetRadioState(false, true);
+    return;
+  }
   GetRouter().SetRadioState(use_remote, remote_active);
 }
 bool TargetUartService::TakePendingRadioTxConfig(Control::UartConfig& out)
@@ -168,6 +214,114 @@ Control::UartConfig TargetUartService::CurrentConfig()
 bool TargetUartService::SetConfigFromControl(const Control::UartConfig& cfg)
 {
   return GetRouter().SetConfigFromControl(cfg);
+}
+
+bool TargetUartService::VendorRequestLength(const uint8_t* req, uint16_t avail,
+                                            uint16_t& len)
+{
+  return TargetUartProtocol::RequestLength(req, avail, len);
+}
+
+bool TargetUartService::HandleVendorCommand(void*, const uint8_t* req, uint16_t len,
+                                            uint8_t* resp, uint16_t cap, uint16_t& out)
+{
+  namespace P = TargetUartProtocol;
+  out = 0U;
+  if (req == nullptr || resp == nullptr || len < 2U || req[0] != P::kCmd ||
+      cap < 2U)
+  {
+    return false;
+  }
+  using namespace XrDap::Vendor;
+  resp[0] = P::kCmd;
+  const auto op = static_cast<P::Op>(req[1]);
+  if (op == P::Op::kHello)
+  {
+    if (len != 2U || cap < P::kHelloReplySize)
+    {
+      resp[1] = kStatusArg;
+      out = 2U;
+      return true;
+    }
+    const Control::UartConfig cfg = CurrentConfig();
+    resp[1] = kStatusOk;
+    resp[2] = P::kVersion;
+    P::Put16(resp + 3, P::kMaxChunk);
+    P::Put32(resp + 5, cfg.baud);
+    resp[9] = static_cast<uint8_t>(Control::kUartFlagActive |
+                                   Control::kUartFlagRemote);
+    out = P::kHelloReplySize;
+    return true;
+  }
+  if (op == P::Op::kClose)
+  {
+    if (len != 2U)
+    {
+      resp[1] = kStatusArg;
+      out = 2U;
+      return true;
+    }
+    g_hub_uart_active = false;
+    g_hub_uart_last_tick.store(0U, std::memory_order_release);
+    resp[1] = kStatusOk;
+    out = 2U;
+    return true;
+  }
+  if (op == P::Op::kConfig)
+  {
+    if (len != P::kConfigRequestSize || cap < P::kConfigReplySize)
+    {
+      resp[1] = (cap < 2U) ? kStatusResource : kStatusArg;
+      out = 2U;
+      return true;
+    }
+    Control::UartConfig cfg{};
+    cfg.baud = P::Get32(req + 2);
+    cfg.data_bits = req[6];
+    cfg.parity = req[7];
+    cfg.stop_bits = req[8];
+    if (!Control::IsValidUartConfig(cfg) || !SetConfigFromControl(cfg))
+    {
+      resp[1] = kStatusArg;
+      out = 2U;
+      return true;
+    }
+    TouchHubUart();
+    resp[1] = kStatusOk;
+    P::Put32(resp + 2, cfg.baud);
+    resp[6] = static_cast<uint8_t>(Control::kUartFlagActive |
+                                   Control::kUartFlagRemote);
+    out = P::kConfigReplySize;
+    return true;
+  }
+  if (op != P::Op::kExchange)
+  {
+    resp[1] = kStatusArg;
+    out = 2U;
+    return true;
+  }
+  uint16_t checked = 0U;
+  if (!P::RequestLength(req, len, checked) || checked != len ||
+      cap < P::kExchangeReplyHeader)
+  {
+    resp[1] = kStatusArg;
+    out = 2U;
+    return true;
+  }
+  const uint16_t tx_len = P::Get16(req + 2);
+  const uint16_t rx_cap = P::Get16(req + 4);
+  const uint16_t room = static_cast<uint16_t>(cap - P::kExchangeReplyHeader);
+  const uint16_t take = rx_cap < room ? rx_cap : room;
+  TouchHubUart();
+  Router& router = GetRouter();
+  const uint16_t accepted = static_cast<uint16_t>(router.PushFromExt(req + 6, tx_len));
+  const uint16_t received = static_cast<uint16_t>(router.PopToExt(
+      resp + P::kExchangeReplyHeader, take));
+  resp[1] = kStatusOk;
+  P::Put16(resp + 2, accepted);
+  P::Put16(resp + 4, received);
+  out = static_cast<uint16_t>(P::kExchangeReplyHeader + received);
+  return true;
 }
 
 }  // namespace XrDap

@@ -43,6 +43,12 @@ class TargetUartService
   static UartRouterStats Stats();
   static Control::UartConfig CurrentConfig();
   static bool SetConfigFromControl(const Control::UartConfig& cfg);
+
+  /// @brief 0x88 Hub 串口厂商命令（核 1 执行上下文调用）/ 0x88 Hub UART vendor command
+  ///        (called from the core-1 execution context).
+  static bool HandleVendorCommand(void* ctx, const uint8_t* req, uint16_t len,
+                                  uint8_t* resp, uint16_t cap, uint16_t& out);
+  static bool VendorRequestLength(const uint8_t* req, uint16_t avail, uint16_t& len);
 };
 
 }  // namespace XrDap
