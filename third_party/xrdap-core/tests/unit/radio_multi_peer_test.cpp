@@ -457,6 +457,10 @@ TEST(radio_multi_peer_hub_interleaves_independent_slots)
   const auto c0 = Command(Byte(DapCmd::CONNECT), 2);
   const auto c1 = Command(Byte(DapCmd::CONNECT), 2);
   CHECK(forward(0U, c0) == HubStatus::kOk);
+  const uint32_t starts_after_slot0_connect = r_host.Restarts();
+  const auto repeated = Command(Byte(DapCmd::INFO), 1);
+  CHECK(forward(0U, repeated) == HubStatus::kOk);
+  CHECK_EQ(r_host.Restarts(), starts_after_slot0_connect);
   CHECK(forward(1U, c1) == HubStatus::kOk);
   CHECK(rem1.RemoteActive());
   CHECK(rem2.RemoteActive());
@@ -468,7 +472,7 @@ TEST(radio_multi_peer_hub_interleaves_independent_slots)
   CHECK(forward(0U, a) == HubStatus::kOk);
   CHECK(e_rem1.last == a);
   CHECK(e_rem2.last == b);
-  CHECK(e_rem1.executed >= 3U);
+  CHECK(e_rem1.executed >= 4U);
   CHECK(e_rem2.executed >= 2U);
 
   std::vector<uint8_t> close_req = {kHubCommand, static_cast<uint8_t>(HubOp::kClose), 0U};

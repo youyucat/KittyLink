@@ -57,19 +57,26 @@ class HubHost
       return;
     }
     Slot& s = slots_[slot];
+    const bool was_bound = bound_slot_ == slot;
     if (!valid)
     {
       s = Slot{};
-      bound_slot_ = 0xFFU;
-      bound_epoch_ = 0U;
+      if (was_bound)
+      {
+        bound_slot_ = 0xFFU;
+        bound_epoch_ = 0U;
+      }
       return;
     }
     const bool changed = !s.configured || s.link_id != link_id ||
                          std::memcmp(s.peer_uid, peer_uid, kUidSize) != 0;
     if (changed)
     {
-      bound_slot_ = 0xFFU;
-      bound_epoch_ = 0U;
+      if (was_bound)
+      {
+        bound_slot_ = 0xFFU;
+        bound_epoch_ = 0U;
+      }
       const bool active = s.session.Active();
       s = Slot{};
       s.configured = true;
