@@ -57,6 +57,7 @@
 #include "probe_info.hpp"
 #include "restart.hpp"
 #include "status_panel.hpp"
+#include "kitty_flash_service.hpp"
 #include "swd_engine.hpp"
 #include "xrdap/control/control.hpp"
 #include "xrdap/control/usb_control.hpp"
@@ -298,6 +299,10 @@ extern "C" void app_main(void)
                               &TargetUartService::HandleVendorCommand, nullptr,
                               &TargetUartService::VendorRequestLength);
 #endif
+  static KittyFlash::Service kitty_flash(GetSwdSet().swd);
+  probe.vendor.SetAux3Command(KittyFlash::kCmd, KittyFlash::kFeature,
+                              &KittyFlash::Service::HandleVendorCommand, &kitty_flash,
+                              &KittyFlash::Service::VendorRequestLength);
   radio_link.SetUsbPipe(
       [](void* ctx, uint8_t* out, uint16_t cap, uint16_t& len, uint32_t& epoch) -> bool
       { return static_cast<DapLink*>(ctx)->TryTakeCommand(out, cap, len, epoch); },

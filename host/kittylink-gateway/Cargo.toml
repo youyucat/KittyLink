@@ -10,6 +10,11 @@ name = "kittylink-gateway"
 path = "src/main.rs"
 doc = false
 
+[[bin]]
+name = "kittylink-flash"
+path = "src/kitty_flash_main.rs"
+doc = false
+
 [dependencies]
 xrdap = { workspace = true }
 clap = { workspace = true }

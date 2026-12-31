@@ -14,6 +14,7 @@ set(XRDAP_COMMON_DIR "${CMAKE_CURRENT_LIST_DIR}")
 include("${XRDAP_COMMON_DIR}/../../third_party/xrdap-core/xrdap_core.cmake")
 set(XRDAP_COMMON_SRCS
     "${XRDAP_COMMON_DIR}/console/console_core.cpp"
+    "${XRDAP_COMMON_DIR}/flash/kitty_flash_service.cpp"
     "${XRDAP_COMMON_DIR}/net/mdns_service.cpp"
     "${XRDAP_COMMON_DIR}/net/wifi_command.cpp"
     "${XRDAP_COMMON_DIR}/net/wifi_sta.cpp"
@@ -26,6 +27,7 @@ set(XRDAP_COMMON_SRCS
     ${XRDAP_CORE_SOURCES})
 set(XRDAP_COMMON_INCLUDES
     "${XRDAP_COMMON_DIR}/console"
+    "${XRDAP_COMMON_DIR}/flash"
     "${XRDAP_COMMON_DIR}/net"
     "${XRDAP_COMMON_DIR}/probe"
     "${XRDAP_COMMON_DIR}/serial"
