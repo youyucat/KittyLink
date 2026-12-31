@@ -1,6 +1,6 @@
 # KittyLink
 
-> Current release: `v0.1.0`
+> Current release: `v0.2.0`
 
 KittyLink is a one-to-many wireless debug gateway for the **Horco DAP_HS ESP32-S3**:
 
@@ -26,6 +26,8 @@ across multiple hosts:
 - One USB transmitter serving multiple PCs and receiver slots.
 - Client authentication, exclusive active leases, FIFO queues and automatic handoff.
 - The KLY1 TCP gateway protocol, fair scheduling and LAN reconnect.
+- A four-deep DAP pipeline spanning OpenOCD DAPP v1, the plugin connection, gateway USB
+  batching and the transmitter `0x87` Hub async queue.
 - A loopback fast path, local CMSIS-DAP TCP probe bridge and managed physical-probe policy.
 - Per-slot target UART, virtual COM, Raw UART TCP and Agent UART MCP tools.
 
@@ -46,16 +48,19 @@ Target C <-- SWD/UART --> Receiver C --/                    |
 ```
 
 The transmitter has one radio and one DAP execution engine. Multi-client concurrency is
-packet-level scheduling, not independent full-rate radios. Interactive DAP commands get
-priority; bulk flash traffic uses a fair queue and cannot be starved. Each slot has one
-active exclusive lease. Other PCs can join a FIFO queue and automatically receive the lease
-after the current holder disconnects or yields.
+packet-level scheduling, not independent full-rate radios. Each client keeps up to four DAP
+requests in flight; consecutive requests for one slot are batched and returned in USB command
+order, while background UART traffic gets a bounded fair turn. Each slot has one active
+exclusive lease. Other PCs can join a FIFO queue and automatically receive the lease after the
+current holder disconnects or yields.
 
 ## Features
 
 - Horco DAP_HS pin mapping with split SWDIO output/readback/direction control.
 - 8-slot RadioLink pairing, aliases, online scanning and receiver identity clearing.
 - `0x87` Hub forwarding with independent per-slot DAP sessions.
+- Four-deep end-to-end DAP pipelining across DAPP v1, KLY1 TCP, gateway USB batching and the
+  transmitter Hub queue, with automatic single-packet fallback for older firmware.
 - `kittylink-gateway` with pairing codes, persistent tokens, slot leases, FIFO handoff and fair scheduling.
 - EmberProbe virtual CMSIS-DAP TCP probe reusing OpenOCD flash, GDB, RTT, sampling, peripherals and RTOS.
 - `0x88` target UART command over the Hub, using receiver UART1 (TX GPIO42 / RX GPIO41).
@@ -148,7 +153,7 @@ Do not flash `kittylink-horco-s3-wifi.bin` for KittyLink multi-slot use.
 Install the KittyLink-enabled EmberProbe VSIX on PCs A, B and C:
 
 ```powershell
-code --install-extension KittyLink-EmberProbe-0.9.18-win32-x64.vsix
+code --install-extension KittyLink-EmberProbe-0.9.22-win32-x64.vsix
 ```
 
 Reload VS Code after installation. Before connecting KittyLink, set EmberProbe's hardware

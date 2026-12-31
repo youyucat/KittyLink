@@ -294,6 +294,141 @@ inline void Air::Land()
   }
 }
 
+/// 仿 ESP32-S3 802.11 raw CSMA/CA 的共享介质：忙时顺延发射，不硬撞毁。
+/// ESP32-S3-style raw 802.11 CSMA/CA shared medium: queue transmissions instead of
+/// colliding when busy.
+struct CsmaBus
+{
+  struct Frame
+  {
+    const void* from;
+    uint32_t frequency_hz;
+    uint64_t end_us;
+    std::vector<uint8_t> data;
+  };
+
+  uint64_t medium_free_us = 0U;
+  std::vector<Frame> in_air;
+};
+
+class FakeCsmaRadio
+{
+ public:
+  static constexpr uint16_t kMaxPayload = 1032U;
+
+  explicit FakeCsmaRadio(CsmaBus& bus) : bus_(bus) {}
+
+  LibXR::ErrorCode Start(const LinkParams& params)
+  {
+    params_ = params;
+    rx_.clear();
+    tx_end_us_ = 0U;
+    ++starts_;
+    return LibXR::ErrorCode::OK;
+  }
+
+  uint16_t MaxPayload() const { return kMaxPayload; }
+
+  LibXR::ErrorCode Send(const uint8_t* data, uint16_t size)
+  {
+    CHECK(size >= 1U && size <= kMaxPayload);
+    Deliver();
+    const uint64_t now = VirtualClock::Read();
+    if (now < tx_end_us_)
+    {
+      return LibXR::ErrorCode::BUSY;
+    }
+    const uint64_t start = std::max(now, bus_.medium_free_us);
+    const uint64_t air_us = 80U + size;
+    tx_end_us_ = start + air_us;
+    bus_.medium_free_us = tx_end_us_;
+    ++sent_;
+    bus_.in_air.push_back(
+        {this, params_.frequency_hz, tx_end_us_, std::vector<uint8_t>(data, data + size)});
+    return LibXR::ErrorCode::OK;
+  }
+
+  bool Sending() const { return VirtualClock::Read() < tx_end_us_; }
+
+  void Poll()
+  {
+    Deliver();
+    if (on_poll)
+    {
+      on_poll();
+    }
+  }
+
+  int Receive(uint8_t* out)
+  {
+    Deliver();
+    if (rx_.empty())
+    {
+      return 0;
+    }
+    const std::vector<uint8_t> packet = std::move(rx_.front());
+    rx_.pop_front();
+    ++received_;
+    std::memcpy(out, packet.data(), packet.size());
+    return static_cast<int>(packet.size());
+  }
+
+  LibXR::ErrorCode Tune(uint32_t frequency_hz)
+  {
+    CHECK(!Sending());
+    Deliver();
+    params_.frequency_hz = frequency_hz;
+    rx_.clear();
+    return LibXR::ErrorCode::OK;
+  }
+
+  int16_t RssiInstant() { return -200; }
+  void PrepareSend() {}
+  uint32_t TxPackets() const { return sent_; }
+  uint32_t TxErrors() const { return 0U; }
+  uint32_t RxPackets() const { return received_; }
+  uint32_t RxErrors() const { return 0U; }
+  uint32_t Rearms() const { return 0U; }
+  uint32_t Restarts() const { return starts_; }
+  void SetPeer(FakeCsmaRadio* peer) { peer_ = peer; }
+
+  std::function<void()> on_poll;
+
+ private:
+  void Deliver()
+  {
+    const uint64_t now = VirtualClock::Read();
+    for (size_t index = 0U; index < bus_.in_air.size();)
+    {
+      if (bus_.in_air[index].end_us > now)
+      {
+        ++index;
+        continue;
+      }
+      const auto frame = std::move(bus_.in_air[index]);
+      bus_.in_air.erase(bus_.in_air.begin() + static_cast<std::ptrdiff_t>(index));
+      if (frame.from == this && peer_ != nullptr &&
+          peer_->params_.frequency_hz == frame.frequency_hz)
+      {
+        peer_->rx_.push_back(frame.data);
+      }
+      else if (frame.from == peer_ && params_.frequency_hz == frame.frequency_hz)
+      {
+        rx_.push_back(frame.data);
+      }
+    }
+  }
+
+  CsmaBus& bus_;
+  FakeCsmaRadio* peer_ = nullptr;
+  LinkParams params_{};
+  uint64_t tx_end_us_ = 0U;
+  std::deque<std::vector<uint8_t>> rx_;
+  uint32_t sent_ = 0U;
+  uint32_t received_ = 0U;
+  uint32_t starts_ = 0U;
+};
+
 /// 假执行器，只留 RadioLink 用到的部分 / Fake executor with only what RadioLink uses.
 class FakeExec
 {

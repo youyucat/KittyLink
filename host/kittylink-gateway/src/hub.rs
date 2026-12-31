@@ -13,6 +13,7 @@ use crate::protocol::SlotInfo;
 
 pub const HUB_COMMAND: u8 = 0x87;
 pub const HUB_FEATURE: u32 = 1 << 8;
+pub const HUB_PIPELINE_FEATURE: u32 = 1 << 10;
 pub const UART_COMMAND: u8 = 0x88;
 pub const UART_FEATURE: u32 = 1 << 9;
 const HUB_FORWARD: u8 = 1;
@@ -52,6 +53,7 @@ pub struct HubClient<T: Transport> {
     transport: T,
     timeout: Duration,
     features: u32,
+    broken: bool,
 }
 
 impl<T: Transport> HubClient<T> {
@@ -60,6 +62,7 @@ impl<T: Transport> HubClient<T> {
             transport,
             timeout,
             features: 0,
+            broken: false,
         }
     }
 
@@ -69,6 +72,10 @@ impl<T: Transport> HubClient<T> {
 
     pub fn supports_uart(&self) -> bool {
         self.features & UART_FEATURE != 0
+    }
+
+    pub fn supports_hub_pipeline(&self) -> bool {
+        self.features & HUB_PIPELINE_FEATURE != 0
     }
 
     pub fn list_slots(&mut self) -> Result<Vec<SlotInfo>, HubError> {
@@ -166,19 +173,12 @@ impl<T: Transport> HubClient<T> {
     }
 
     pub fn forward(&mut self, slot: u8, dap: &[u8]) -> Result<Vec<u8>, HubError> {
-        if slot >= 8 {
-            return Err(HubError::Protocol(format!("slot {slot} is outside 0..7")));
+        if self.broken {
+            return Err(HubError::Transport(
+                "USB transport is desynchronized after a batched transfer failure".into(),
+            ));
         }
-        if dap.is_empty() || dap.len() > HUB_MAX_DAP_PACKET {
-            return Err(HubError::Protocol(format!(
-                "DAP packet size {} is outside 1..={HUB_MAX_DAP_PACKET}",
-                dap.len()
-            )));
-        }
-        let mut request = Vec::with_capacity(HUB_OVERHEAD + dap.len());
-        request.extend_from_slice(&[HUB_COMMAND, HUB_FORWARD, slot]);
-        request.extend_from_slice(&(dap.len() as u16).to_le_bytes());
-        request.extend_from_slice(dap);
+        let request = build_hub_request(slot, dap)?;
         self.transport
             .send(&request)
             .map_err(|error| HubError::Transport(error.to_string()))?;
@@ -189,6 +189,92 @@ impl<T: Transport> HubClient<T> {
         let mut reply = parse_hub_response(&response, slot)?;
         clamp_dap_info_packet_size(dap, &mut reply);
         Ok(reply)
+    }
+
+    /// 将同一槽位的多条 0x87 请求先全部送入 USB DAP 命令池，再按顺序收取响应。
+    /// 发送端同时支持新的异步 Hub 时会并行维护多条无线命令；旧固件仍可正确逐条执行。
+    /// Push all 0x87 requests for one slot into the USB DAP command pool before reading
+    /// responses. New transmitters pipeline the radio commands; older firmware executes
+    /// them sequentially without breaking protocol ordering.
+    pub fn forward_batch(&mut self, requests: &[(u8, Vec<u8>)]) -> Vec<Result<Vec<u8>, HubError>> {
+        if requests.len() <= 1 {
+            return requests
+                .iter()
+                .map(|(slot, dap)| self.forward(*slot, dap))
+                .collect();
+        }
+        if self.broken {
+            return requests
+                .iter()
+                .map(|_| {
+                    Err(HubError::Transport(
+                        "USB transport is desynchronized after a batched transfer failure".into(),
+                    ))
+                })
+                .collect();
+        }
+        let mut encoded = Vec::with_capacity(requests.len());
+        for (slot, dap) in requests {
+            match build_hub_request(*slot, dap) {
+                Ok(request) => encoded.push((*slot, dap.as_slice(), request)),
+                Err(error) => {
+                    let mut results: Vec<Result<Vec<u8>, HubError>> =
+                        Vec::with_capacity(requests.len());
+                    for _ in 0..encoded.len() {
+                        results.push(Err(HubError::Transport(
+                            "batched Hub request was not sent".into(),
+                        )));
+                    }
+                    results.push(Err(error));
+                    results.resize_with(requests.len(), || {
+                        Err(HubError::Transport(
+                            "batched Hub request was not sent".into(),
+                        ))
+                    });
+                    return results;
+                }
+            }
+        }
+
+        let mut send_failure = None;
+        for (index, (_, _, request)) in encoded.iter().enumerate() {
+            if let Err(error) = self.transport.send(request) {
+                self.broken = true;
+                send_failure = Some((index, error.to_string()));
+                break;
+            }
+        }
+        let sent = send_failure
+            .as_ref()
+            .map_or(encoded.len(), |(index, _)| *index);
+        let mut results = Vec::with_capacity(requests.len());
+        for index in 0..sent {
+            let (slot, dap, _) = &encoded[index];
+            let response = match self.transport.recv(self.timeout) {
+                Ok(response) => response,
+                Err(error) => {
+                    self.broken = true;
+                    results.push(Err(HubError::Transport(error.to_string())));
+                    break;
+                }
+            };
+            match parse_hub_response(&response, *slot) {
+                Ok(mut reply) => {
+                    clamp_dap_info_packet_size(dap, &mut reply);
+                    results.push(Ok(reply));
+                }
+                Err(error) => results.push(Err(error)),
+            }
+        }
+        if let Some((_, message)) = send_failure {
+            results.push(Err(HubError::Transport(message)));
+        }
+        results.resize_with(requests.len(), || {
+            Err(HubError::Transport(
+                "batched Hub response was not received".into(),
+            ))
+        });
+        results
     }
 
     /// 通过 Hub 的独立槽位会话访问接收端目标 UART。
@@ -254,6 +340,23 @@ impl<T: Transport> HubClient<T> {
     }
 }
 
+fn build_hub_request(slot: u8, dap: &[u8]) -> Result<Vec<u8>, HubError> {
+    if slot >= 8 {
+        return Err(HubError::Protocol(format!("slot {slot} is outside 0..7")));
+    }
+    if dap.is_empty() || dap.len() > HUB_MAX_DAP_PACKET {
+        return Err(HubError::Protocol(format!(
+            "DAP packet size {} is outside 1..={HUB_MAX_DAP_PACKET}",
+            dap.len()
+        )));
+    }
+    let mut request = Vec::with_capacity(HUB_OVERHEAD + dap.len());
+    request.extend_from_slice(&[HUB_COMMAND, HUB_FORWARD, slot]);
+    request.extend_from_slice(&(dap.len() as u16).to_le_bytes());
+    request.extend_from_slice(dap);
+    Ok(request)
+}
+
 pub fn parse_hub_response(response: &[u8], expected_slot: u8) -> Result<Vec<u8>, HubError> {
     if response.len() < HUB_OVERHEAD || response[0] != HUB_COMMAND {
         return Err(HubError::Protocol("malformed 0x87 Hub response".into()));
@@ -310,6 +413,7 @@ fn clamp_dap_info_packet_size(request: &[u8], response: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
 
     #[test]
     fn response_validation_checks_slot_and_length() {
@@ -333,5 +437,58 @@ mod tests {
         let mut small = [0x00, 0x02, 0x00, 0x02];
         clamp_dap_info_packet_size(&[0x00, 0xFF], &mut small);
         assert_eq!(small, [0x00, 0x02, 0x00, 0x02]);
+    }
+
+    struct BatchTransport {
+        sent: Vec<Vec<u8>>,
+        pending: VecDeque<Vec<u8>>,
+        recv_calls: usize,
+    }
+
+    impl Transport for BatchTransport {
+        fn send(&mut self, request: &[u8]) -> xrdap::Result<()> {
+            self.sent.push(request.to_vec());
+            let dap = &request[HUB_OVERHEAD..];
+            let mut response = vec![HUB_COMMAND, 0, request[2]];
+            response.extend_from_slice(&(dap.len() as u16).to_le_bytes());
+            response.extend_from_slice(dap);
+            self.pending.push_back(response);
+            Ok(())
+        }
+
+        fn recv(&mut self, _timeout: Duration) -> xrdap::Result<Vec<u8>> {
+            assert_eq!(
+                self.sent.len(),
+                3,
+                "all batch requests must reach USB first"
+            );
+            self.recv_calls += 1;
+            self.pending
+                .pop_front()
+                .ok_or_else(|| xrdap::Error::Timeout("no batch response".into()))
+        }
+
+        fn describe(&self) -> String {
+            "batch test transport".into()
+        }
+    }
+
+    #[test]
+    fn forward_batch_submits_all_usb_requests_before_reading_replies() {
+        let transport = BatchTransport {
+            sent: Vec::new(),
+            pending: VecDeque::new(),
+            recv_calls: 0,
+        };
+        let mut hub = HubClient::new(transport, Duration::from_secs(1));
+        let requests = vec![(2, vec![0x05, 1]), (2, vec![0x05, 2]), (2, vec![0x05, 3])];
+        let replies = hub.forward_batch(&requests).into_iter().collect::<Vec<_>>();
+        assert_eq!(
+            replies.into_iter().map(Result::unwrap).collect::<Vec<_>>(),
+            vec![vec![0x05, 1], vec![0x05, 2], vec![0x05, 3]]
+        );
+        let transport = hub.into_inner();
+        assert_eq!(transport.sent.len(), 3);
+        assert_eq!(transport.recv_calls, 3);
     }
 }

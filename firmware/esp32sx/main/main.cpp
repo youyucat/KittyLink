@@ -286,7 +286,7 @@ extern "C" void app_main(void)
   static RadioStore radio_store;
   static S3RadioLink radio_link(radio_tx, probe.exec, radio_store, radio_uid);
   probe.vendor.SetAuxCommand(
-      Radio::kHubCommand, Radio::kHubFeature,
+      Radio::kHubCommand, Radio::kHubFeature | Radio::kHubPipelineFeature,
       [](void* ctx, const uint8_t* req, uint16_t len, uint8_t* resp, uint16_t cap,
          uint16_t& out) -> bool
       {

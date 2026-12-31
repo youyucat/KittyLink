@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.2.0 - 2026-12-31
+
+### Performance
+
+- Add a four-deep end-to-end DAP pipeline: DAPP v1 negotiation, plugin KLY1 in-flight
+  requests, gateway ordered response writing and USB batching, and asynchronous `0x87` Hub
+  forwarding on the transmitter.
+- Keep DAP commands FIFO within each slot, preserve UART arbitration, and fall back to
+  one-command forwarding when the transmitter does not advertise the new Hub pipeline
+  feature bit.
+- Coalesce same-slot pipelined requests before USB transfers and retain strict response
+  ordering for `DAP_Connect`, transfers, `DAP_Disconnect`, and slot barriers.
+
+### Validation
+
+- Add simulated transmitter/receiver Hub pipeline tests covering four in-flight commands,
+  ordered responses, and a 32-command CSMA throughput comparison.
+- Add gateway tests proving four USB requests are submitted before replies are read and
+  same-slot TCP responses remain in request order.
+
 ## v0.1.0 - 2026-12-29
 
 First public KittyLink release.

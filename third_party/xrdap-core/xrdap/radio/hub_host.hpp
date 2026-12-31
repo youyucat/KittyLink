@@ -35,6 +35,9 @@ class HubHost
 
  public:
   using PeerMacFn = void (*)(void* ctx, bool has_peer, const uint8_t* peer_uid);
+  using SubmitFn = bool (*)(void* ctx, uint32_t epoch, const uint8_t* resp, uint16_t len);
+
+  static constexpr uint8_t kPipelineWindow = 4U;
 
   HubHost(RadioPort<RadioT>& port, PeerMacFn peer_mac = nullptr, void* peer_mac_ctx = nullptr)
       : port_(port), peer_mac_(peer_mac), peer_mac_ctx_(peer_mac_ctx)
@@ -146,6 +149,254 @@ class HubHost
     return ok;
   }
 
+  /// 是否还能接收指定槽位的异步入站命令。同一批流水线固定绑定一个槽位，避免在途应答
+  /// 与射频身份切换交叉。 / Whether one more command for this slot can enter the async
+  /// pipeline. One in-flight batch stays bound to one slot so radio identity changes cannot
+  /// interleave with pending answers.
+  bool CanAcceptAsync(uint8_t slot) const
+  {
+    return slot < Slots && slots_[slot].configured && pipe_count_ < kPipelineWindow &&
+           (pipe_count_ == 0U || pipeline_slot_ == slot);
+  }
+
+  bool HasRoom() const { return pipe_count_ < kPipelineWindow; }
+
+  /// 异步入队一条 DAP 命令；应答完成后按 USB 命令顺序通过 submit 提交 Hub 包装后的
+  /// 0x87 应答。 / Enqueue one DAP command asynchronously; once complete, submit the
+  /// Hub-wrapped 0x87 response in USB command order through submit.
+  bool EnqueueAsync(uint8_t slot, const uint8_t* req, uint16_t len, uint32_t epoch,
+                    SubmitFn submit, void* submit_ctx)
+  {
+    if (submit == nullptr || !CanAcceptAsync(slot) || req == nullptr || len == 0U ||
+        len > kMaxMessage)
+    {
+      return false;
+    }
+    Slot& target = slots_[slot];
+    if (pipe_count_ == 0U)
+    {
+      pipeline_slot_ = slot;
+      pipeline_submit_ = submit;
+      pipeline_submit_ctx_ = submit_ctx;
+      if (!BindSlot(slot) || !ReachPeer(slot, target))
+      {
+        PipeSlot& failed = pipe_slots_[pipe_tail_];
+        InitPipeSlot(failed, slot, req, len, epoch);
+        SetPipeError(failed, slot);
+        AdvancePipeTail();
+        return true;
+      }
+    }
+    const uint32_t hz = SwjClockHz(req, len);
+    if (hz != 0U)
+    {
+      target.swd_hz = hz;
+    }
+    const uint32_t now = NowUs();
+    PipeSlot& entry = pipe_slots_[pipe_tail_];
+    InitPipeSlot(entry, slot, req, len, epoch);
+    entry.seq = port_.NextCommandSequence();
+    entry.execution_us = ExecutionUs(req, len, target.swd_hz);
+    entry.wait_us = kPipeBaseWaitUs + entry.execution_us;
+    entry.tx_count = FragmentCount(len, port_.Fragment());
+    entry.begin_us = now;
+    AdvancePipeTail();
+    return true;
+  }
+
+  /// 推进异步 Hub 流水线：收应答、按 USB 顺序提交、超时重传并继续发送窗口内请求。
+  /// Advance the async Hub pipeline: receive answers, submit in USB order, retransmit
+  /// timeouts, and continue transmitting the in-flight window.
+  bool PollAsync(uint32_t now, SubmitFn submit, void* submit_ctx)
+  {
+    if constexpr (Slots <= 1U)
+    {
+      (void)now;
+      (void)submit;
+      (void)submit_ctx;
+      return false;
+    }
+    if (pipe_count_ == 0U)
+    {
+      return false;
+    }
+    pipeline_submit_ = submit != nullptr ? submit : pipeline_submit_;
+    pipeline_submit_ctx_ = submit_ctx != nullptr ? submit_ctx : pipeline_submit_ctx_;
+    bool progressed = false;
+    RadioT& radio = port_.Radio();
+    uint8_t* const rx = port_.Rx();
+
+    // Step A: drain RX and reassemble answers for any slot in the window.
+    for (uint8_t iteration = 0U; iteration < 16U; ++iteration)
+    {
+      radio.Poll();
+      const int n = radio.Receive(rx);
+      if (n == 0)
+      {
+        break;
+      }
+      if (n < kHeader || rx[0] != kAnswer)
+      {
+        continue;
+      }
+      const uint8_t sequence = rx[1];
+      for (uint8_t offset = 0U; offset < pipe_count_; ++offset)
+      {
+        PipeSlot& entry = pipe_slots_[(pipe_head_ + offset) % kPipelineWindow];
+        if (entry.state == PipeState::DONE || entry.seq != sequence)
+        {
+          continue;
+        }
+        const auto result = entry.reassembler.Add(rx, n, port_.Fragment());
+        if (result == Reassembler::Result::COMPLETE)
+        {
+          FinishPipeReply(entry);
+          entry.state = PipeState::DONE;
+          ++completed_;
+          const uint32_t rtt = now - entry.begin_us;
+          last_rtt_us_ = rtt;
+          if (rtt > max_rtt_us_)
+          {
+            max_rtt_us_ = rtt;
+          }
+          Slot& source = slots_[entry.slot];
+          source.peer_lost = false;
+          source.heard_us = now;
+          source.session.OnSent(now);
+          progressed = true;
+        }
+        else if (result == Reassembler::Result::REJECTED)
+        {
+          SetPipeError(entry, entry.slot);
+          entry.state = PipeState::DONE;
+          ++rejected_;
+          progressed = true;
+        }
+        else if (result == Reassembler::Result::INCOMPLETE && entry.reassembler.LastFragmentNew())
+        {
+          entry.sent_us = now;
+          entry.wait_us = kPacketWaitUs;
+          progressed = true;
+        }
+        break;
+      }
+    }
+
+    // Step B: USB responses must stay in request order.
+    while (pipe_count_ > 0U && pipe_slots_[pipe_head_].state == PipeState::DONE)
+    {
+      PipeSlot& head = pipe_slots_[pipe_head_];
+      if (pipeline_submit_ != nullptr &&
+          !pipeline_submit_(pipeline_submit_ctx_, head.epoch, head.reply, head.reply_len))
+      {
+        break;
+      }
+      head.state = PipeState::FREE;
+      pipe_head_ = static_cast<uint8_t>((pipe_head_ + 1U) % kPipelineWindow);
+      --pipe_count_;
+      progressed = true;
+      now = NowUs();
+    }
+    if (pipe_count_ == 0U)
+    {
+      pipeline_slot_ = 0xFFU;
+    }
+
+    // Step C: expire or retransmit the oldest in-flight request.
+    if (pipe_count_ > 0U && pipe_slots_[pipe_head_].state == PipeState::IN_FLIGHT)
+    {
+      now = NowUs();
+      PipeSlot& oldest = pipe_slots_[pipe_head_];
+      const uint32_t budget = kBudgetUs + oldest.execution_us;
+      if (now - oldest.begin_us >= budget)
+      {
+        FailPipePipeline(oldest.slot);
+        progressed = true;
+      }
+      else if (now - oldest.sent_us >= oldest.wait_us)
+      {
+        oldest.wait_us =
+            oldest.wait_us * 2U < kMaxWaitUs ? oldest.wait_us * 2U : kMaxWaitUs;
+        for (uint8_t offset = 0U; offset < pipe_count_; ++offset)
+        {
+          PipeSlot& entry = pipe_slots_[(pipe_head_ + offset) % kPipelineWindow];
+          if (entry.state != PipeState::DONE)
+          {
+            entry.state = PipeState::PENDING_TX;
+            entry.tx_frag = 0U;
+            entry.reassembler.Reset();
+          }
+        }
+        progressed = true;
+      }
+    }
+
+    // Step D: pump one radio packet when the half-duplex transceiver is idle.
+    for (uint8_t offset = 0U; offset < pipe_count_; ++offset)
+    {
+      PipeSlot& entry = pipe_slots_[(pipe_head_ + offset) % kPipelineWindow];
+      if (entry.state != PipeState::PENDING_TX)
+      {
+        continue;
+      }
+      radio.Poll();
+      if (radio.Sending())
+      {
+        break;
+      }
+      if (entry.tx_frag == 0U && entry.sends == 0U)
+      {
+        entry.begin_us = NowUs();
+      }
+      const uint16_t packet_len =
+          BuildFragment(kCommand, entry.seq, entry.req, entry.req_len, port_.Fragment(),
+                        entry.tx_frag, port_.Tx());
+      const auto tx =
+          radio.Send(port_.Tx(), static_cast<decltype(radio.MaxPayload())>(packet_len));
+      if (tx == LibXR::ErrorCode::OK)
+      {
+        ++entry.tx_frag;
+        progressed = true;
+        if (entry.tx_frag >= entry.tx_count)
+        {
+          entry.state = PipeState::IN_FLIGHT;
+          ++entry.sends;
+          entry.sent_us = NowUs();
+          if (entry.sends == 1U)
+          {
+            entry.wait_us = kPipeBaseWaitUs + entry.execution_us;
+          }
+        }
+      }
+      else if (tx != LibXR::ErrorCode::BUSY)
+      {
+        FailPipePipeline(entry.slot);
+        progressed = true;
+      }
+      break;
+    }
+    return progressed;
+  }
+
+  uint8_t InFlight() const { return pipe_count_; }
+  bool HasPendingTx() const
+  {
+    for (uint8_t offset = 0U; offset < pipe_count_; ++offset)
+    {
+      if (pipe_slots_[(pipe_head_ + offset) % kPipelineWindow].state ==
+          PipeState::PENDING_TX)
+      {
+        return true;
+      }
+    }
+    return false;
+  }
+  uint8_t PipelineSlot() const { return pipeline_slot_; }
+  uint32_t LastRttUs() const { return last_rtt_us_; }
+  uint32_t MaxRttUs() const { return max_rtt_us_; }
+  uint32_t Completed() const { return completed_; }
+  uint32_t Rejected() const { return rejected_; }
+
   /// 客户端释放槽位：结束远端会话，下一次命令重新建立 DAP_Connect。
   /// Client releases a slot: end the remote session so the next command starts a fresh
   /// DAP_Connect.
@@ -214,6 +465,7 @@ class HubHost
   {
     bound_slot_ = 0xFFU;
     bound_epoch_ = 0U;
+    DiscardAsync();
     for (uint8_t i = 0U; i < Slots; ++i)
     {
       if (slots_[i].configured)
@@ -231,6 +483,34 @@ class HubHost
   }
 
  private:
+  enum class PipeState : uint8_t
+  {
+    FREE = 0,
+    PENDING_TX,
+    IN_FLIGHT,
+    DONE,
+  };
+
+  struct PipeSlot
+  {
+    PipeState state = PipeState::FREE;
+    uint8_t slot = 0xFFU;
+    uint8_t seq = 0U;
+    uint32_t epoch = 0U;
+    uint16_t req_len = 0U;
+    uint16_t reply_len = 0U;
+    uint32_t begin_us = 0U;
+    uint32_t sent_us = 0U;
+    uint32_t wait_us = 0U;
+    uint32_t execution_us = 0U;
+    uint8_t sends = 0U;
+    uint8_t tx_frag = 0U;
+    uint8_t tx_count = 0U;
+    uint8_t req[kMaxMessage] = {};
+    uint8_t reply[kHubReplyOverhead + kMaxMessage] = {};
+    Reassembler reassembler{reply + kHubReplyOverhead, kMaxMessage};
+  };
+
   struct Slot
   {
     bool configured = false;
@@ -244,6 +524,94 @@ class HubHost
   };
 
   static constexpr uint32_t kQuietUs = 1'000'000U;
+  static constexpr uint32_t kPipeBaseWaitUs = 6'000U;
+  static constexpr uint32_t kMaxWaitUs = 200'000U;
+  static constexpr uint32_t kBudgetUs = 1'000'000U;
+  static constexpr uint8_t kPipelineStorage = Slots > 1U ? kPipelineWindow : 1U;
+
+  void InitPipeSlot(PipeSlot& entry, uint8_t slot, const uint8_t* req, uint16_t len,
+                    uint32_t epoch)
+  {
+    entry.state = PipeState::PENDING_TX;
+    entry.slot = slot;
+    entry.seq = 0U;
+    entry.epoch = epoch;
+    entry.req_len = len;
+    entry.reply_len = 0U;
+    entry.begin_us = 0U;
+    entry.sent_us = 0U;
+    entry.wait_us = 0U;
+    entry.execution_us = 0U;
+    entry.sends = 0U;
+    entry.tx_frag = 0U;
+    entry.tx_count = 0U;
+    std::memcpy(entry.req, req, len);
+    entry.reassembler.Reset();
+  }
+
+  void AdvancePipeTail()
+  {
+    pipe_tail_ = static_cast<uint8_t>((pipe_tail_ + 1U) % kPipelineWindow);
+    ++pipe_count_;
+  }
+
+  void SetPipeError(PipeSlot& entry, uint8_t slot)
+  {
+    entry.reply[0] = kHubCommand;
+    entry.reply[1] = static_cast<uint8_t>(HubStatus::kRadioError);
+    entry.reply[2] = slot;
+    entry.reply[3] = 0U;
+    entry.reply[4] = 0U;
+    entry.reply_len = kHubReplyOverhead;
+  }
+
+  void FinishPipeReply(PipeSlot& entry)
+  {
+    const uint16_t payload_len = entry.reassembler.Size();
+    entry.reply[0] = kHubCommand;
+    entry.reply[1] = static_cast<uint8_t>(HubStatus::kOk);
+    entry.reply[2] = entry.slot;
+    entry.reply[3] = static_cast<uint8_t>(payload_len);
+    entry.reply[4] = static_cast<uint8_t>(payload_len >> 8U);
+    const uint16_t clamped = ClampDapInfoPacketSizeResponse(
+        entry.req, entry.req_len, entry.reply + kHubReplyOverhead, payload_len);
+    entry.reply[3] = static_cast<uint8_t>(clamped);
+    entry.reply[4] = static_cast<uint8_t>(clamped >> 8U);
+    entry.reply_len = static_cast<uint16_t>(kHubReplyOverhead + clamped);
+  }
+
+  void FailPipePipeline(uint8_t slot)
+  {
+    for (uint8_t offset = 0U; offset < pipe_count_; ++offset)
+    {
+      PipeSlot& entry = pipe_slots_[(pipe_head_ + offset) % kPipelineWindow];
+      if (entry.state != PipeState::DONE)
+      {
+        SetPipeError(entry, entry.slot);
+        entry.state = PipeState::DONE;
+      }
+    }
+    if (slot < Slots)
+    {
+      Slot& source = slots_[slot];
+      source.peer_lost = true;
+      (void)source.session.OnDisconnect();
+    }
+  }
+
+  void DiscardAsync()
+  {
+    for (uint8_t i = 0U; i < kPipelineStorage; ++i)
+    {
+      pipe_slots_[i].state = PipeState::FREE;
+    }
+    pipe_head_ = 0U;
+    pipe_tail_ = 0U;
+    pipe_count_ = 0U;
+    pipeline_slot_ = 0xFFU;
+    pipeline_submit_ = nullptr;
+    pipeline_submit_ctx_ = nullptr;
+  }
 
   bool BindSlot(uint8_t slot)
   {
@@ -358,6 +726,17 @@ class HubHost
   PeerMacFn peer_mac_ = nullptr;
   void* peer_mac_ctx_ = nullptr;
   Slot slots_[Slots]{};
+  PipeSlot pipe_slots_[kPipelineStorage]{};
+  SubmitFn pipeline_submit_ = nullptr;
+  void* pipeline_submit_ctx_ = nullptr;
+  uint8_t pipeline_slot_ = 0xFFU;
+  uint8_t pipe_head_ = 0U;
+  uint8_t pipe_tail_ = 0U;
+  uint8_t pipe_count_ = 0U;
+  uint32_t last_rtt_us_ = 0U;
+  uint32_t max_rtt_us_ = 0U;
+  uint32_t completed_ = 0U;
+  uint32_t rejected_ = 0U;
   uint8_t bound_slot_ = 0xFFU;
   uint32_t bound_epoch_ = 0U;
 };

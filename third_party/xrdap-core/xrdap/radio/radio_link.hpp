@@ -611,13 +611,19 @@ class RadioLink
         TryFlushUsbReapply();
       }
     }
-    if (pair_requested_ && !port_.Pairing() && !remote_.Answering())
+    bool hub_pipeline_idle = true;
+    if constexpr (PeerSlots > 1U)
+    {
+      hub_pipeline_idle = !hub_mode_ || (hub_.InFlight() == 0U && !hub_deferred_valid_);
+    }
+    if (pair_requested_ && !port_.Pairing() && !remote_.Answering() && hub_pipeline_idle)
     {
       pair_requested_ = false;
       if constexpr (PeerSlots > 1U)
       {
         hub_.Reset();
         hub_mode_ = false;
+        ClearHubUsbPipeline();
       }
       StartPairing();
     }
@@ -660,7 +666,11 @@ class RadioLink
       if (hub_mode_)
       {
         HubSyncConfig();
-        hub_.Serve();
+        ServiceHubPipeline();
+        if (hub_.InFlight() == 0U && !hub_deferred_valid_)
+        {
+          hub_.Serve();
+        }
         UpdateLivePeerStatus();
         PublishSnapshot();
         return true;
@@ -712,6 +722,14 @@ class RadioLink
 
   bool PipelineActive() const
   {
+    if constexpr (PeerSlots > 1U)
+    {
+      if (hub_mode_)
+      {
+        return WindowSize > 1U && usb_take_ != nullptr && port_.Running() &&
+               !port_.Pairing();
+      }
+    }
     return WindowSize > 1U && usb_take_ != nullptr && port_.Running() &&
            !port_.Pairing() &&
            (setting_ == RoleSetting::HOST ||
@@ -720,15 +738,50 @@ class RadioLink
 
   uint8_t InFlight() const
   {
+    uint8_t hub_in_flight = 0U;
+    if constexpr (PeerSlots > 1U)
+    {
+      hub_in_flight =
+          static_cast<uint8_t>(hub_.InFlight() + (hub_deferred_valid_ ? 1U : 0U));
+    }
     return static_cast<uint8_t>(
-        host_.InFlight() +
+        host_.InFlight() + hub_in_flight +
         ((pipe_barrier_pending_ || pipe_barrier_resp_pending_) ? 1U : 0U));
   }
 
   bool PipelineHot() const
   {
-    return port_.Running() && !port_.Pairing() && host_.HasPendingTx() &&
+    bool hub_tx = false;
+    if constexpr (PeerSlots > 1U)
+    {
+      hub_tx = hub_.HasPendingTx();
+    }
+    return port_.Running() && !port_.Pairing() && (host_.HasPendingTx() || hub_tx) &&
            !port_.Radio().Sending();
+  }
+
+  uint32_t HubCompleted() const
+  {
+    if constexpr (PeerSlots > 1U)
+    {
+      return hub_.Completed();
+    }
+    else
+    {
+      return 0U;
+    }
+  }
+
+  uint32_t HubRejected() const
+  {
+    if constexpr (PeerSlots > 1U)
+    {
+      return hub_.Rejected();
+    }
+    else
+    {
+      return 0U;
+    }
   }
 
   bool Running() const { return port_.Running(); }
@@ -854,6 +907,76 @@ class RadioLink
                                                 resp + kHubReplyOverhead, remote_len);
     return ReplyHub(resp, HubStatus::kOk, slot, resp + kHubReplyOverhead, remote_len, cap,
                     out);
+  }
+
+  /// 让 0x87 Hub 复用 USB DapLink 的异步命令队列。只有非屏障、同一槽位的 Forward 请求进入
+  /// 无线流水线；换槽位、Close、Disconnect 和普通 DAP 命令先缓存，等当前窗口按序应答完再
+  /// 执行，保证 USB 响应顺序和远端会话语义不变。
+  /// Reuse the DapLink USB async command queue for the 0x87 Hub. Only non-barrier Forward
+  /// requests for one slot enter the radio pipeline; slot changes, Close, Disconnect and
+  /// ordinary DAP commands are deferred until the current window has answered in order.
+  void ServiceHubPipeline()
+  {
+    if constexpr (PeerSlots > 1U && WindowSize > 1U)
+    {
+      if (usb_take_ == nullptr)
+      {
+        return;
+      }
+      (void)hub_.PollAsync(NowUs(), &RadioLink::SubmitUsbHook, this);
+      if (hub_deferred_valid_)
+      {
+        if (hub_.InFlight() != 0U)
+        {
+          return;
+        }
+        if (!hub_deferred_resp_pending_)
+        {
+          ExecuteHubDeferred();
+        }
+        if (!hub_deferred_valid_)
+        {
+          return;
+        }
+        if (!SubmitUsb(hub_deferred_resp_epoch_, hub_deferred_resp_,
+                       hub_deferred_resp_len_))
+        {
+          hub_deferred_resp_pending_ = true;
+          return;
+        }
+        hub_deferred_resp_pending_ = false;
+        hub_deferred_valid_ = false;
+        return;
+      }
+
+      bool added = false;
+      while (hub_.HasRoom())
+      {
+        uint16_t len = 0U;
+        uint32_t epoch = 0U;
+        if (!usb_take_(usb_ctx_, hub_take_req_, sizeof(hub_take_req_), len, epoch))
+        {
+          break;
+        }
+        last_usb_us_ = NowUs();
+        exec_.ObserveActivity(Transport::USB, hub_take_req_, len);
+        if (TryEnqueueHubUsb(hub_take_req_, len, epoch))
+        {
+          added = true;
+          continue;
+        }
+        std::memcpy(hub_deferred_req_, hub_take_req_, len);
+        hub_deferred_len_ = len;
+        hub_deferred_epoch_ = epoch;
+        hub_deferred_resp_pending_ = false;
+        hub_deferred_valid_ = true;
+        break;
+      }
+      if (added)
+      {
+        (void)hub_.PollAsync(NowUs(), &RadioLink::SubmitUsbHook, this);
+      }
+    }
   }
 
   /// @brief 处理本类的控制口操作（settings.hpp 的 Op）/ Handle this class's control port
@@ -1150,7 +1273,10 @@ class RadioLink
       return (setting_ == RoleSetting::REMOTE) ||
              (setting_ == RoleSetting::AUTO && !mp_.usb_host_attached);
     }
-    return setting_ == RoleSetting::REMOTE;
+    else
+    {
+      return setting_ == RoleSetting::REMOTE;
+    }
   }
 
   uint8_t EffectiveRadioSlot() const
@@ -1167,7 +1293,10 @@ class RadioLink
       }
       return mp_.peers.active_slot;
     }
-    return 0U;
+    else
+    {
+      return 0U;
+    }
   }
 
   void CancelActiveGesture()
@@ -1340,6 +1469,7 @@ class RadioLink
     {
       hub_.Reset();
       hub_mode_ = false;
+      ClearHubUsbPipeline();
     }
     ResetSessions();
     setting_ = settings_.role;
@@ -1662,6 +1792,74 @@ class RadioLink
       }
       return true;
     }
+  }
+
+  bool TryEnqueueHubUsb(const uint8_t* req, uint16_t len, uint32_t epoch)
+  {
+    uint16_t checked = 0U;
+    if (req == nullptr || len < kHubRequestOverhead ||
+        !HubRequestLength(req, len, checked) || checked != len ||
+        req[1] != static_cast<uint8_t>(HubOp::kForward))
+    {
+      return false;
+    }
+    const uint8_t slot = req[2];
+    const uint16_t dap_len = static_cast<uint16_t>(
+        static_cast<uint16_t>(req[3]) | (static_cast<uint16_t>(req[4]) << 8U));
+    const uint8_t* dap = req + kHubRequestOverhead;
+    if (dap_len == 0U || IsCommand(dap, dap_len, DapCmd::DISCONNECT) ||
+        !hub_.CanAcceptAsync(slot))
+    {
+      return false;
+    }
+    return hub_.EnqueueAsync(slot, dap, dap_len, epoch, &RadioLink::SubmitUsbHook, this);
+  }
+
+  void ClearHubUsbPipeline()
+  {
+    hub_deferred_valid_ = false;
+    hub_deferred_resp_pending_ = false;
+    hub_deferred_len_ = 0U;
+    hub_deferred_epoch_ = 0U;
+    hub_deferred_resp_epoch_ = 0U;
+    hub_deferred_resp_len_ = 0U;
+  }
+
+  void ExecuteHubDeferred()
+  {
+    uint16_t out = 0U;
+    bool handled = false;
+    if (hub_deferred_len_ >= 3U && hub_deferred_req_[0] == kHubCommand)
+    {
+      handled = HandleHubCommand(hub_deferred_req_, hub_deferred_len_,
+                                 hub_deferred_resp_, sizeof(hub_deferred_resp_), out);
+    }
+    else
+    {
+      if constexpr (PeerSlots > 1U)
+      {
+        hub_.Reset();
+        hub_mode_ = false;
+      }
+      handled =
+          OnUsbCommand(Transport::USB, hub_deferred_req_, hub_deferred_len_,
+                       hub_deferred_resp_, sizeof(hub_deferred_resp_), out);
+    }
+    if (!handled)
+    {
+      exec_.ExecuteHere(Transport::USB, hub_deferred_req_, hub_deferred_len_,
+                        hub_deferred_resp_, sizeof(hub_deferred_resp_), out);
+    }
+    exec_.ObserveActivity(Transport::USB, hub_deferred_req_, hub_deferred_len_);
+    hub_deferred_resp_epoch_ = hub_deferred_epoch_;
+    hub_deferred_resp_len_ = out;
+    if (!SubmitBlocking(hub_deferred_resp_epoch_, hub_deferred_resp_, out))
+    {
+      hub_deferred_resp_pending_ = true;
+      return;
+    }
+    hub_deferred_resp_pending_ = false;
+    hub_deferred_valid_ = false;
   }
 
   bool SelectSlot(uint8_t slot, bool defer_nvs_save, bool from_control_forward)
@@ -2582,6 +2780,8 @@ class RadioLink
   }
 
   static constexpr uint16_t kPipeBufSize = (WindowSize > 1U) ? kMaxMessage : 1U;
+  static constexpr uint16_t kHubUsbBufferSize =
+      (PeerSlots > 1U && WindowSize > 1U) ? kMaxMessage : 1U;
 
   ExecT& exec_;
   Store& store_;
@@ -2612,6 +2812,15 @@ class RadioLink
   bool usb_poisoned_epoch_valid_ = false;
   uint32_t usb_poisoned_epoch_ = 0U;
   bool hub_mode_ = false;
+  uint8_t hub_take_req_[kHubUsbBufferSize] = {};
+  uint8_t hub_deferred_req_[kHubUsbBufferSize] = {};
+  uint8_t hub_deferred_resp_[kHubUsbBufferSize] = {};
+  uint16_t hub_deferred_len_ = 0U;
+  uint32_t hub_deferred_epoch_ = 0U;
+  bool hub_deferred_valid_ = false;
+  uint16_t hub_deferred_resp_len_ = 0U;
+  uint32_t hub_deferred_resp_epoch_ = 0U;
+  bool hub_deferred_resp_pending_ = false;
 
   bool session_wireless_ = false;
   bool session_local_ = false;

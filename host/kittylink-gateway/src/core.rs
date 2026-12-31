@@ -1,12 +1,12 @@
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use xrdap::raw::transport::Transport;
 
 use crate::hub::{HubClient, RadioManage};
 use crate::protocol::SlotInfo;
-use crate::scheduler::{classify_dap, FairQueue};
+use crate::scheduler::{FairQueue, TrafficClass};
 
 pub type JobResult<T> = Result<T, String>;
 pub type Reply<T> = Sender<JobResult<T>>;
@@ -41,7 +41,14 @@ pub fn forward_job(slot: u8, dap: Vec<u8>) -> (Job, Receiver<JobResult<Vec<u8>>>
 
 pub fn uart_job(slot: u8, request: Vec<u8>) -> (Job, Receiver<JobResult<Vec<u8>>>) {
     let (reply, receiver) = mpsc::channel();
-    (Job::Uart { slot, request, reply }, receiver)
+    (
+        Job::Uart {
+            slot,
+            request,
+            reply,
+        },
+        receiver,
+    )
 }
 
 pub fn slots_job() -> (Job, Receiver<JobResult<Vec<SlotInfo>>>) {
@@ -63,6 +70,7 @@ pub fn run_core<T: Transport>(
     transport: T,
     receiver: Receiver<Job>,
     interactive_burst: usize,
+    pipeline_depth: usize,
     timeout: Duration,
 ) {
     let mut hub = HubClient::new(transport, timeout);
@@ -88,7 +96,62 @@ pub fn run_core<T: Transport>(
                 let _ = reply.send(hub.list_slots().map_err(|error| error.to_string()));
             }
             Job::Forward { slot, dap, reply } => {
-                let _ = reply.send(hub.forward(slot, &dap).map_err(|error| error.to_string()));
+                let mut batch = vec![(slot, dap, reply)];
+                if pipeline_depth > 1 {
+                    // A pipelined TCP client writes several DAP frames back-to-back. Give the
+                    // dispatcher a very short coalescing window so the core sees the same burst
+                    // while adding only sub-millisecond latency to a lone interactive command.
+                    const COALESCE_WINDOW: Duration = Duration::from_micros(250);
+                    let deadline = Instant::now() + COALESCE_WINDOW;
+                    while batch.len() < pipeline_depth {
+                        for job in queue.take_matching(pipeline_depth - batch.len(), |job| {
+                            matches!(job, Job::Forward { slot: candidate, .. } if *candidate == slot)
+                        }) {
+                            if let Job::Forward {
+                                slot: candidate,
+                                dap,
+                                reply,
+                            } = job
+                            {
+                                batch.push((candidate, dap, reply));
+                            }
+                        }
+                        if batch.len() >= pipeline_depth {
+                            break;
+                        }
+                        let Some(remaining) = deadline.checked_duration_since(Instant::now())
+                        else {
+                            break;
+                        };
+                        match receiver.recv_timeout(remaining) {
+                            Ok(Job::Forward {
+                                slot: candidate,
+                                dap,
+                                reply,
+                            }) if candidate == slot => {
+                                batch.push((candidate, dap, reply));
+                            }
+                            Ok(job) => {
+                                enqueue(&mut queue, job);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+                if batch.len() == 1 {
+                    let (slot, dap, reply) = batch.pop().expect("one DAP job");
+                    let _ = reply.send(hub.forward(slot, &dap).map_err(|error| error.to_string()));
+                    continue;
+                }
+                let requests: Vec<(u8, Vec<u8>)> = batch
+                    .iter()
+                    .map(|(slot, dap, _)| (*slot, dap.clone()))
+                    .collect();
+                let results = hub.forward_batch(&requests);
+                for ((_, _, reply), result) in batch.into_iter().zip(results) {
+                    let _ = reply.send(result.map_err(|error| error.to_string()));
+                }
             }
             Job::Uart {
                 slot,
@@ -109,7 +172,10 @@ pub fn run_core<T: Transport>(
 
 fn enqueue(queue: &mut FairQueue<Job>, job: Job) {
     let class = match &job {
-        Job::Forward { dap, .. } => classify_dap(dap),
+        // Keep every DAP request from the same slot in FIFO order. A pipelined batch may mix
+        // register and block transfers whose order is part of the SWD stream; UART stays in
+        // the lower-priority class and still gets a bounded turn through `interactive_burst`.
+        Job::Forward { .. } => TrafficClass::Interactive,
         // UART polls are continuous streams; treating them as bulk lets interactive DAP
         // commands take priority while the fair queue still guarantees progress.
         Job::Uart { .. } => crate::scheduler::TrafficClass::Bulk,
@@ -123,9 +189,18 @@ fn enqueue(queue: &mut FairQueue<Job>, job: Job) {
 pub fn spawn_core<T: Transport + 'static>(
     transport: T,
     interactive_burst: usize,
+    pipeline_depth: usize,
     timeout: Duration,
 ) -> (Sender<Job>, thread::JoinHandle<()>) {
     let (sender, receiver) = mpsc::channel();
-    let handle = thread::spawn(move || run_core(transport, receiver, interactive_burst, timeout));
+    let handle = thread::spawn(move || {
+        run_core(
+            transport,
+            receiver,
+            interactive_burst,
+            pipeline_depth,
+            timeout,
+        )
+    });
     (sender, handle)
 }

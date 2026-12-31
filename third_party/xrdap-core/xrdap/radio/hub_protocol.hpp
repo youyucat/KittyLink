@@ -13,6 +13,7 @@ namespace XrDap::Radio
 
 inline constexpr uint8_t kHubCommand = 0x87U;
 inline constexpr uint32_t kHubFeature = 1U << 8;
+inline constexpr uint32_t kHubPipelineFeature = 1U << 10;
 inline constexpr uint16_t kHubRequestOverhead = 5U;
 inline constexpr uint16_t kHubReplyOverhead = 5U;
 inline constexpr uint16_t kHubMaxDapPacket = 1024U - kHubRequestOverhead;

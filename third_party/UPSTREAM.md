@@ -8,6 +8,8 @@
 - Local functional additions:
   - `xrdap/radio/hub_protocol.hpp`
   - `xrdap/radio/hub_host.hpp`
+  - asynchronous four-deep `HubHost` pipeline with ordered USB submission, retry and legacy
+    fallback gating
   - `xrdap/portability.hpp` for MSVC-compatible packed wire layouts
   - supporting `DapVendor::SetAuxCommand()` and RadioLink integration
 

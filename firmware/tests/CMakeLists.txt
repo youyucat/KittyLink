@@ -12,6 +12,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(COMMON ${CMAKE_CURRENT_LIST_DIR}/../common)
 set(CORE ${CMAKE_CURRENT_LIST_DIR}/../../third_party/xrdap-core)
 set(LIBXR_DIR ${CMAKE_CURRENT_LIST_DIR}/../../third_party/libxr)
+include("${CORE}/xrdap_core.cmake")
 
 # Core 的命令号取自 libxr 的 CMSIS-DAP 定义，所以测试也要 libxr 的头文件。Linux 主机还会
 # 编译 libxr 的 Linux 层来覆盖需要线程的测试；Windows 主机只跑纯逻辑，不需要 libudev 等
@@ -126,4 +127,25 @@ if(UNIX)
   target_compile_options(kittylink_uart_tcp_tests PRIVATE -Wall -Wextra -Werror)
   add_test(NAME kittylink_uart_tcp_tests COMMAND kittylink_uart_tcp_tests)
   set_tests_properties(kittylink_uart_tcp_tests PROPERTIES TIMEOUT 15)
+endif()
+
+if(WIN32)
+  add_executable(kittylink_hub_pipeline_tests
+      xrdap_test_main_win.cpp
+      xrdap_test_clock_win.cpp
+      test_hub_pipeline.cpp
+      ${XRDAP_CORE_PURE_SOURCES}
+  )
+  target_include_directories(kittylink_hub_pipeline_tests PRIVATE
+      ${CORE}
+      ${CORE}/tests/unit
+      ${CORE}/tests/stub
+      ${LIBXR_DIR}/src
+      ${LIBXR_DIR}/system/none
+      ${LIBXR_INCLUDE_DIRS}
+  )
+  target_compile_options(kittylink_hub_pipeline_tests PRIVATE
+      /utf-8 /W4 /WX /wd4127 /wd4244 /wd4324
+  )
+  add_test(NAME kittylink_hub_pipeline_tests COMMAND kittylink_hub_pipeline_tests)
 endif()

@@ -5,11 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
-use xrdap::raw::transport::usb::UsbTransport;
 use kittylink_gateway::auth::AuthStore;
 use kittylink_gateway::core::spawn_core;
 use kittylink_gateway::hub::HubClient;
 use kittylink_gateway::server::{serve, SharedState};
+use xrdap::raw::transport::usb::UsbTransport;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -45,7 +45,7 @@ struct Args {
     #[arg(long)]
     revoke_all: bool,
 
-    /// Interactive DAP commands served before one bulk slot gets a turn.
+    /// DAP frames served before one background UART request gets a turn.
     #[arg(long, default_value_t = 4)]
     interactive_burst: usize,
 
@@ -85,10 +85,12 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut hub = HubClient::new(transport, timeout);
     hub.ensure_hub_support()?;
     let uart_supported = hub.supports_uart();
+    let pipeline_depth = if hub.supports_hub_pipeline() { 4 } else { 1 };
     let initial_slots = hub.list_slots()?;
     let transport = hub.into_inner();
 
-    let (core_tx, _core_thread) = spawn_core(transport, args.interactive_burst, timeout);
+    let (core_tx, _core_thread) =
+        spawn_core(transport, args.interactive_burst, pipeline_depth, timeout);
     let shared = Arc::new(SharedState::new(auth, core_tx, uart_supported));
     let listener = TcpListener::bind(&args.listen)?;
     let endpoint = listener.local_addr()?;
@@ -107,6 +109,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             "unavailable (update transmitter/receiver firmware)"
         }
     );
+    println!("Hub pipeline depth: {}", pipeline_depth);
     if args.no_auth {
         println!("Authentication: disabled");
     } else if args.fixed_pair_code.is_some() {

@@ -252,7 +252,7 @@ python -m esptool --chip esp32s3 -p COM5 -b 460800 `
 “MCU 配置 → 硬件后端”选择 **OpenOCD**。
 
 ```powershell
-code --install-extension KittyLink-EmberProbe-0.9.21-win32-x64.vsix
+code --install-extension KittyLink-EmberProbe-0.9.22-win32-x64.vsix
 ```
 
 ### 3. 配置电脑 A 的发送端网关
@@ -355,9 +355,11 @@ RoboMaster 现场建议：
 - Horco SWD 分体引脚和 SGM3157 方向控制约束。
 - 多槽配对持久化、掉线刷新、按键手势和 LED 状态。
 - 0x87 Hub 随机槽位交错、槽位独立会话和同槽位射频绑定复用。
+- 插件/网关/发送端 4 深度 DAP 流水线顺序、批量 USB 提交和 CSMA 模拟吞吐回归。
 - 0x88 UART 协议长度、参数校验、忙碌等待和跨槽位独立性。
 - 网关配对码、持久令牌、槽位租约、公平调度和 TCP 转发。
 - DAP_Info 包长钳制以及 1019 字节 DAP_TransferBlock 路径。
+- 旧发送端缺少 Hub pipeline 能力位 bit10 时自动退回单包模式。
 - EmberProbe CMSIS-DAP TCP 桥、OpenOCD 参数继承、虚拟探针和侧栏交互。
 - ESP-IDF 5.5.6 下 Radio 与 Wi-Fi 镜像的完整编译、链接和合并。
 - EmberProbe 快速测试、类型检查、ESLint 和格式检查。

@@ -1,6 +1,6 @@
 # KittyLink
 
-> 当前发布版本：`v0.1.0`
+> 当前发布版本：`v0.2.0`
 
 KittyLink 是一套基于 **Horco DAP_HS ESP32-S3** 的一主多从无线调试方案：
 
@@ -24,6 +24,7 @@ KittyLink 建立在 XR-DAP 开源生态的 CMSIS-DAP、SWD、RadioLink 等基础
 - 一个 USB 发送端服务多台电脑和多个接收端槽位。
 - 客户端认证、独占活动租约、FIFO 排队和自动交接。
 - KLY1 TCP 网关协议、公平调度和局域网重连。
+- 插件、KLY1 连接、网关 USB 和发送端 `0x87` Hub 端到端 4 深度 DAP 流水线。
 - 本机 `127.0.0.1` 直连、本地 CMSIS-DAP TCP 探针桥和物理探针托管。
 - 按槽位访问目标 UART、虚拟 COM、Raw UART TCP 和 Agent 串口 MCP。
 
@@ -46,8 +47,9 @@ KittyLink 自己的网关、固件产物、插件资源和用户文档统一使�
 发送端只有一套 2.4 GHz 射频和一套 DAP 执行资源，因此：
 
 - 单台电脑连接一个接收端时，独占整条无线链路带宽。
-- 多台电脑同时使用时，网关按槽位和命令类型分时调度，属于**数据包级并行**。
-- RTT、内存读取、断点、寄存器等交互命令优先；Flash 等批量传输使用公平队列，保证不会被饿死。
+- 多台电脑同时使用时，网关按槽位和批次 FIFO 调度，属于**数据包级并行**。
+- 每个客户端最多保持 4 条 DAP 在途；同一槽位的连续请求聚合成一个批次，按 USB 命令顺序
+  返回，后台 UART 请求由公平队列保证有界推进。
 - 同一槽位同一时间只有一个活动租约；其他电脑可以进入 FIFO 等待队列，当前电脑断开或点击让出后，
   网关关闭旧会话并自动把租约交给队首。
 
@@ -56,6 +58,8 @@ KittyLink 自己的网关、固件产物、插件资源和用户文档统一使�
 - Horco DAP_HS 真实引脚和分体式 SWDIO 方向控制。
 - 8 槽 RadioLink 配对、别名、在线扫描、清除和掉线刷新。
 - `0x87` 多槽 Hub：每个槽位保留独立 DAP 会话、SWD 时钟和远端状态。
+- 4 深度 DAP 流水线：OpenOCD DAPP v1、插件连接、网关 USB 批处理和发送端 Hub 异步队列
+  贯通，旧固件通过能力位自动退回单包模式。
 - `kittylink-gateway`：独占发送端 USB，提供 TCP 网关、认证令牌、槽位租约和公平调度。
 - 同槽位 FIFO 排队与自动交接：A 正在烧录时 B、C 可以排队，A 让出后 B 接入，B 让出后 C 接入。
 - 单电脑多槽接入：同一台电脑可同时持有多个接收端的虚拟探针，不需要为每个接收端准备物理探针。
@@ -162,13 +166,13 @@ Get-FileHash host\bin\kittylink-gateway.exe -Algorithm SHA256
 三台电脑都需要安装带 KittyLink 适配的 EmberProbe 插件。当前发布包为：
 
 ```text
-KittyLink-EmberProbe-0.9.21-win32-x64.vsix
+KittyLink-EmberProbe-0.9.22-win32-x64.vsix
 ```
 
 在 VS Code 中安装：
 
 ```powershell
-code --install-extension KittyLink-EmberProbe-0.9.21-win32-x64.vsix
+code --install-extension KittyLink-EmberProbe-0.9.22-win32-x64.vsix
 ```
 
 也可以在 VS Code 扩展面板中使用“从 VSIX 安装”，然后重载窗口。

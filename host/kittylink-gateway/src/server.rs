@@ -2,13 +2,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::auth::AuthStore;
-use crate::core::{close_job, forward_job, manage_job, slots_job, uart_job, Job};
+use crate::core::{close_job, forward_job, manage_job, slots_job, uart_job, Job, JobResult};
 use crate::hub::{RadioManage, UART_COMMAND};
 use crate::protocol::{
     json_frame, read_frame, write_frame, Frame, FrameType, HelloRequest, HelloResponse,
@@ -84,6 +84,21 @@ enum LeaseOutcome {
 enum ReleaseOutcome {
     Released,
     Cancelled,
+}
+
+const MAX_DAP_IN_FLIGHT_PER_CLIENT: usize = 4;
+
+enum ResponseWork {
+    Frame(FrameType, Vec<u8>),
+    DapJob {
+        slot: u8,
+        receiver: Receiver<JobResult<Vec<u8>>>,
+    },
+}
+
+struct QueuedResponse {
+    work: ResponseWork,
+    done: Sender<io::Result<()>>,
 }
 
 pub struct SharedState {
@@ -406,7 +421,7 @@ pub fn serve(
                 let state = Arc::clone(&shared);
                 thread::spawn(move || {
                     state.active_clients.fetch_add(1, Ordering::AcqRel);
-                    if let Err(error) = handle_client(stream, &state) {
+                    if let Err(error) = handle_client(stream, Arc::clone(&state)) {
                         eprintln!("KittyLink client error: {error}");
                     }
                     state.active_clients.fetch_sub(1, Ordering::AcqRel);
@@ -422,172 +437,323 @@ pub fn serve(
     Ok(())
 }
 
-fn handle_client(mut stream: TcpStream, shared: &SharedState) -> io::Result<()> {
+fn handle_client(mut stream: TcpStream, shared: Arc<SharedState>) -> io::Result<()> {
     stream.set_nodelay(true)?;
+    let writer_stream = stream.try_clone()?;
+    let (response_tx, response_rx) = mpsc::channel::<QueuedResponse>();
+    let writer_shared = Arc::clone(&shared);
+    let writer =
+        thread::spawn(move || response_writer_loop(writer_stream, response_rx, writer_shared));
+
     let mut authenticated = false;
     let mut client_id = 0u64;
     let mut lease_slot = None;
+    let mut pending_done = VecDeque::new();
+    let loop_result: io::Result<()> = (|| {
+        let mut failure = None;
+        loop {
+            if pending_done.len() >= MAX_DAP_IN_FLIGHT_PER_CLIENT {
+                if let Err(error) = wait_for_response(&mut pending_done) {
+                    failure = Some(error);
+                    break;
+                }
+            }
 
-    loop {
-        let Some(frame) = read_frame(&mut stream)? else {
-            break;
-        };
-        if !authenticated {
-            if frame.kind != FrameType::Hello {
-                send_hello_error(&mut stream, "HELLO is required before other requests")?;
+            let frame = match read_frame(&mut stream) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break,
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            };
+
+            if !authenticated {
+                if frame.kind != FrameType::Hello {
+                    queue_json(
+                        &response_tx,
+                        &mut pending_done,
+                        FrameType::HelloResponse,
+                        &HelloResponse {
+                            ok: false,
+                            error: Some("HELLO is required before other requests".into()),
+                            token: None,
+                            client_id: None,
+                            slots: Vec::new(),
+                        },
+                    )?;
+                    continue;
+                }
+                match authenticate(&frame, &shared) {
+                    Ok(response) => {
+                        authenticated = true;
+                        client_id = response
+                            .client_id
+                            .unwrap_or_else(|| shared.next_client_id());
+                        queue_json(
+                            &response_tx,
+                            &mut pending_done,
+                            FrameType::HelloResponse,
+                            &response,
+                        )?;
+                    }
+                    Err(message) => queue_json(
+                        &response_tx,
+                        &mut pending_done,
+                        FrameType::HelloResponse,
+                        &HelloResponse {
+                            ok: false,
+                            error: Some(message),
+                            token: None,
+                            client_id: None,
+                            slots: Vec::new(),
+                        },
+                    )?,
+                }
                 continue;
             }
-            match authenticate(&frame, shared) {
-                Ok(response) => {
-                    authenticated = true;
-                    client_id = response
-                        .client_id
-                        .unwrap_or_else(|| shared.next_client_id());
-                    write_json(&mut stream, FrameType::HelloResponse, &response)?;
-                }
-                Err(message) => send_hello_error(&mut stream, &message)?,
-            }
-            continue;
-        }
 
-        match frame.kind {
-            FrameType::Hello => {
-                let response = HelloResponse {
-                    ok: false,
-                    error: Some("connection is already authenticated".into()),
-                    token: None,
-                    client_id: None,
-                    slots: Vec::new(),
-                };
-                write_json(&mut stream, FrameType::HelloResponse, &response)?;
-            }
-            FrameType::Ping => {
-                write_json(
-                    &mut stream,
+            let queued = match frame.kind {
+                FrameType::Hello => Some(queued_json(
+                    FrameType::HelloResponse,
+                    &HelloResponse {
+                        ok: false,
+                        error: Some("connection is already authenticated".into()),
+                        token: None,
+                        client_id: None,
+                        slots: Vec::new(),
+                    },
+                )?),
+                FrameType::Ping => Some(queued_json(
                     FrameType::PingResponse,
                     &PingResponse {
                         ok: true,
                         version: PROTOCOL_VERSION,
                         uart: shared.uart_supported,
                     },
-                )?;
-            }
-            FrameType::Slots => {
-                let response = match shared.query_slots() {
-                    Ok(slots) => SlotsResponse {
-                        ok: true,
-                        error: None,
-                        slots,
-                    },
-                    Err(error) => SlotsResponse {
-                        ok: false,
-                        error: Some(error),
-                        slots: Vec::new(),
-                    },
-                };
-                write_json(&mut stream, FrameType::SlotsResponse, &response)?;
-            }
-            FrameType::Manage => {
-                let request: ManageRequest = serde_json::from_slice(&frame.payload)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-                let response = match shared.manage(request) {
-                    Ok(()) => ManageResponse {
-                        ok: true,
-                        error: None,
-                    },
-                    Err(error) => ManageResponse {
-                        ok: false,
-                        error: Some(error),
-                    },
-                };
-                write_json(&mut stream, FrameType::ManageResponse, &response)?;
-            }
-            FrameType::Lease => {
-                let request: LeaseRequest = serde_json::from_slice(&frame.payload)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-                let response = match shared.lease(client_id, request.slot, request.wait) {
-                    Ok(LeaseOutcome::Granted) => {
-                        lease_slot = Some(request.slot);
-                        LeaseResponse {
+                )?),
+                FrameType::Slots => {
+                    let response = match shared.query_slots() {
+                        Ok(slots) => SlotsResponse {
+                            ok: true,
+                            error: None,
+                            slots,
+                        },
+                        Err(error) => SlotsResponse {
+                            ok: false,
+                            error: Some(error),
+                            slots: Vec::new(),
+                        },
+                    };
+                    Some(queued_json(FrameType::SlotsResponse, &response)?)
+                }
+                FrameType::Manage => {
+                    drain_responses(&mut pending_done)?;
+                    let request: ManageRequest = serde_json::from_slice(&frame.payload)
+                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                    let response = match shared.manage(request) {
+                        Ok(()) => ManageResponse {
+                            ok: true,
+                            error: None,
+                        },
+                        Err(error) => ManageResponse {
+                            ok: false,
+                            error: Some(error),
+                        },
+                    };
+                    Some(queued_json(FrameType::ManageResponse, &response)?)
+                }
+                FrameType::Lease => {
+                    drain_responses(&mut pending_done)?;
+                    let request: LeaseRequest = serde_json::from_slice(&frame.payload)
+                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                    let response = match shared.lease(client_id, request.slot, request.wait) {
+                        Ok(LeaseOutcome::Granted) => {
+                            lease_slot = Some(request.slot);
+                            LeaseResponse {
+                                ok: true,
+                                slot: request.slot,
+                                error: None,
+                                waiting: false,
+                                queue_position: None,
+                            }
+                        }
+                        Ok(LeaseOutcome::Waiting { position }) => LeaseResponse {
                             ok: true,
                             slot: request.slot,
                             error: None,
+                            waiting: true,
+                            queue_position: Some(position),
+                        },
+                        Err(error) => LeaseResponse {
+                            ok: false,
+                            slot: request.slot,
+                            error: Some(error),
                             waiting: false,
                             queue_position: None,
-                        }
-                    }
-                    Ok(LeaseOutcome::Waiting { position }) => LeaseResponse {
-                        ok: true,
-                        slot: request.slot,
-                        error: None,
-                        waiting: true,
-                        queue_position: Some(position),
-                    },
-                    Err(error) => LeaseResponse {
-                        ok: false,
-                        slot: request.slot,
-                        error: Some(error),
-                        waiting: false,
-                        queue_position: None,
-                    },
-                };
-                write_json(&mut stream, FrameType::LeaseResponse, &response)?;
-            }
-            FrameType::Release => {
-                let request: ReleaseRequest = serde_json::from_slice(&frame.payload)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-                let released = shared.release(client_id, request.slot);
-                if matches!(released, Ok(ReleaseOutcome::Released)) {
-                    if lease_slot == Some(request.slot) {
-                        lease_slot = None;
-                    }
-                    close_slot(shared, request.slot);
-                    let _ = shared.finish_close(request.slot);
+                        },
+                    };
+                    Some(queued_json(FrameType::LeaseResponse, &response)?)
                 }
-                let response = match released {
-                    Ok(_) => ReleaseResponse {
-                        ok: true,
-                        slot: request.slot,
-                        error: None,
-                    },
-                    Err(error) => ReleaseResponse {
-                        ok: false,
-                        slot: request.slot,
-                        error: Some(error),
-                    },
-                };
-                write_json(&mut stream, FrameType::ReleaseResponse, &response)?;
-            }
-            FrameType::Dap => {
-                write_dap_response(&mut stream, shared, client_id, lease_slot, &frame.payload)?;
-            }
-            FrameType::Uart => {
-                let payload = shared.handle_uart(client_id, lease_slot, &frame.payload);
-                write_frame(&mut stream, FrameType::UartResponse, &payload)?;
-            }
-            FrameType::HelloResponse
-            | FrameType::LeaseResponse
-            | FrameType::ReleaseResponse
-            | FrameType::SlotsResponse
-            | FrameType::DapResponse
-            | FrameType::PingResponse
-            | FrameType::ManageResponse
-            | FrameType::UartResponse => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "client sent a response frame",
-                ));
+                FrameType::Release => {
+                    drain_responses(&mut pending_done)?;
+                    let request: ReleaseRequest = serde_json::from_slice(&frame.payload)
+                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                    let released = shared.release(client_id, request.slot);
+                    if matches!(released, Ok(ReleaseOutcome::Released)) {
+                        if lease_slot == Some(request.slot) {
+                            lease_slot = None;
+                        }
+                        close_slot(&shared, request.slot);
+                        let _ = shared.finish_close(request.slot);
+                    }
+                    let response = match released {
+                        Ok(_) => ReleaseResponse {
+                            ok: true,
+                            slot: request.slot,
+                            error: None,
+                        },
+                        Err(error) => ReleaseResponse {
+                            ok: false,
+                            slot: request.slot,
+                            error: Some(error),
+                        },
+                    };
+                    Some(queued_json(FrameType::ReleaseResponse, &response)?)
+                }
+                FrameType::Dap => Some(prepare_dap_response(
+                    &shared,
+                    client_id,
+                    lease_slot,
+                    &frame.payload,
+                )?),
+                FrameType::Uart => {
+                    let payload = shared.handle_uart(client_id, lease_slot, &frame.payload);
+                    Some(ResponseWork::Frame(FrameType::UartResponse, payload))
+                }
+                FrameType::HelloResponse
+                | FrameType::LeaseResponse
+                | FrameType::ReleaseResponse
+                | FrameType::SlotsResponse
+                | FrameType::DapResponse
+                | FrameType::PingResponse
+                | FrameType::ManageResponse
+                | FrameType::UartResponse => {
+                    failure = Some(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "client sent a response frame",
+                    ));
+                    break;
+                }
+            };
+            if let Some(work) = queued {
+                if let Err(error) = queue_work(&response_tx, &mut pending_done, work) {
+                    failure = Some(error);
+                    break;
+                }
             }
         }
-    }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    })();
+
+    drop(response_tx);
+    let writer_result = writer
+        .join()
+        .map_err(|_| io::Error::other("KittyLink response writer panicked"))?;
 
     if authenticated {
         if let Ok(Some(slot)) = shared.disconnect_client(client_id) {
-            close_slot(shared, slot);
+            close_slot(&shared, slot);
             let _ = shared.finish_close(slot);
         }
     }
+    match loop_result {
+        Err(error) => Err(error),
+        Ok(()) => writer_result,
+    }
+}
+
+fn response_writer_loop(
+    mut stream: TcpStream,
+    receiver: Receiver<QueuedResponse>,
+    shared: Arc<SharedState>,
+) -> io::Result<()> {
+    let mut failure = None;
+    for queued in receiver {
+        let result = match queued.work {
+            ResponseWork::Frame(kind, payload) => write_frame(&mut stream, kind, &payload),
+            ResponseWork::DapJob { slot, receiver } => {
+                let result = receiver
+                    .recv_timeout(Duration::from_secs(12))
+                    .map_err(|_| "DAP forwarding timed out".to_string())
+                    .and_then(|result| result);
+                shared.dap_finished(slot);
+                write_dap_result(&mut stream, result)
+            }
+        };
+        let completion = match &result {
+            Ok(()) => Ok(()),
+            Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
+        };
+        let _ = queued.done.send(completion);
+        if let Err(error) = result {
+            if failure.is_none() {
+                failure = Some(error);
+            }
+        }
+    }
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+fn queue_work(
+    sender: &Sender<QueuedResponse>,
+    pending_done: &mut VecDeque<Receiver<io::Result<()>>>,
+    work: ResponseWork,
+) -> io::Result<()> {
+    let (done_tx, done_rx) = mpsc::channel();
+    sender
+        .send(QueuedResponse {
+            work,
+            done: done_tx,
+        })
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "response writer stopped"))?;
+    pending_done.push_back(done_rx);
     Ok(())
+}
+
+fn wait_for_response(pending_done: &mut VecDeque<Receiver<io::Result<()>>>) -> io::Result<()> {
+    let receiver = pending_done.pop_front().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::BrokenPipe, "response writer queue is empty")
+    })?;
+    receiver
+        .recv()
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "response writer stopped"))?
+}
+
+fn drain_responses(pending_done: &mut VecDeque<Receiver<io::Result<()>>>) -> io::Result<()> {
+    while !pending_done.is_empty() {
+        wait_for_response(pending_done)?;
+    }
+    Ok(())
+}
+
+fn queued_json<T: serde::Serialize>(kind: FrameType, value: &T) -> io::Result<ResponseWork> {
+    Ok(ResponseWork::Frame(kind, json_frame(value)?))
+}
+
+fn queue_json<T: serde::Serialize>(
+    sender: &Sender<QueuedResponse>,
+    pending_done: &mut VecDeque<Receiver<io::Result<()>>>,
+    kind: FrameType,
+    value: &T,
+) -> io::Result<()> {
+    queue_work(sender, pending_done, queued_json(kind, value)?)
 }
 
 fn authenticate(frame: &Frame, shared: &SharedState) -> Result<HelloResponse, String> {
@@ -625,35 +791,44 @@ fn authenticate(frame: &Frame, shared: &SharedState) -> Result<HelloResponse, St
     })
 }
 
-fn write_dap_response(
-    stream: &mut TcpStream,
+fn prepare_dap_response(
     shared: &SharedState,
     client_id: u64,
     lease_slot: Option<u8>,
     payload: &[u8],
-) -> io::Result<()> {
+) -> io::Result<ResponseWork> {
     if payload.len() < 2 {
-        return write_dap_error(stream, "DAP frame must contain slot and command");
+        return Ok(ResponseWork::Frame(
+            FrameType::DapResponse,
+            dap_error_payload("DAP frame must contain slot and command"),
+        ));
     }
     let slot = payload[0];
     let dap = &payload[1..];
     let Some(leased) = lease_slot else {
-        return write_dap_error(stream, "lease a slot before sending DAP packets");
+        return Ok(ResponseWork::Frame(
+            FrameType::DapResponse,
+            dap_error_payload("lease a slot before sending DAP packets"),
+        ));
     };
     if slot != leased || shared.held_slot(client_id).ok().flatten() != Some(slot) {
-        return write_dap_error(stream, "DAP slot does not match the client lease");
+        return Ok(ResponseWork::Frame(
+            FrameType::DapResponse,
+            dap_error_payload("DAP slot does not match the client lease"),
+        ));
     }
     let (job, receiver) = forward_job(slot, dap.to_vec());
+    if shared.core_tx.send(job).is_err() {
+        return Ok(ResponseWork::Frame(
+            FrameType::DapResponse,
+            dap_error_payload("gateway worker is not running"),
+        ));
+    }
     shared.dap_started(slot);
-    let result = if shared.core_tx.send(job).is_ok() {
-        receiver
-            .recv_timeout(Duration::from_secs(12))
-            .map_err(|_| "DAP forwarding timed out".to_string())
-            .and_then(|result| result)
-    } else {
-        Err("gateway worker is not running".to_string())
-    };
-    shared.dap_finished(slot);
+    Ok(ResponseWork::DapJob { slot, receiver })
+}
+
+fn write_dap_result(stream: &mut TcpStream, result: JobResult<Vec<u8>>) -> io::Result<()> {
     match result {
         Ok(response) => {
             let mut output = Vec::with_capacity(1 + response.len());
@@ -665,31 +840,15 @@ fn write_dap_response(
     }
 }
 
-fn write_dap_error(stream: &mut TcpStream, message: &str) -> io::Result<()> {
+fn dap_error_payload(message: &str) -> Vec<u8> {
     let mut payload = Vec::with_capacity(1 + message.len());
     payload.push(1);
     payload.extend_from_slice(message.as_bytes());
-    write_frame(stream, FrameType::DapResponse, &payload)
+    payload
 }
 
-fn send_hello_error(stream: &mut TcpStream, message: &str) -> io::Result<()> {
-    let response = HelloResponse {
-        ok: false,
-        error: Some(message.to_string()),
-        token: None,
-        client_id: None,
-        slots: Vec::new(),
-    };
-    write_json(stream, FrameType::HelloResponse, &response)
-}
-
-fn write_json<T: serde::Serialize>(
-    stream: &mut TcpStream,
-    kind: FrameType,
-    value: &T,
-) -> io::Result<()> {
-    let bytes = json_frame(value)?;
-    write_frame(stream, kind, &bytes)
+fn write_dap_error(stream: &mut TcpStream, message: &str) -> io::Result<()> {
+    write_frame(stream, FrameType::DapResponse, &dap_error_payload(message))
 }
 
 fn close_slot(shared: &SharedState, slot: u8) {

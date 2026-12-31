@@ -1,15 +1,10 @@
 use std::collections::VecDeque;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use xrdap::raw::control::{
-    OP_RADIO_CLEAR_SLOT, OP_RADIO_PAIR, OP_RADIO_PEERS, OP_RADIO_SCAN_PEERS, OP_RADIO_SET_ALIAS,
-    STATUS_OK,
-};
-use xrdap::raw::transport::Transport;
 use kittylink_gateway::auth::AuthStore;
 use kittylink_gateway::core::spawn_core;
 use kittylink_gateway::protocol::{
@@ -18,6 +13,11 @@ use kittylink_gateway::protocol::{
     UART_STATUS_WAIT,
 };
 use kittylink_gateway::server::{serve, SharedState};
+use xrdap::raw::control::{
+    OP_RADIO_CLEAR_SLOT, OP_RADIO_PAIR, OP_RADIO_PEERS, OP_RADIO_SCAN_PEERS, OP_RADIO_SET_ALIAS,
+    STATUS_OK,
+};
+use xrdap::raw::transport::Transport;
 
 #[derive(Default)]
 struct FakeState {
@@ -30,6 +30,13 @@ struct FakeState {
 struct FakeTransport {
     pending: VecDeque<Vec<u8>>,
     state: Arc<Mutex<FakeState>>,
+    batch_gate: Option<Arc<BatchGate>>,
+}
+
+struct BatchGate {
+    count: Mutex<usize>,
+    ready: Condvar,
+    expected: usize,
 }
 
 impl FakeTransport {
@@ -37,6 +44,19 @@ impl FakeTransport {
         Self {
             pending: VecDeque::new(),
             state,
+            batch_gate: None,
+        }
+    }
+
+    fn with_batch_gate(state: Arc<Mutex<FakeState>>, expected: usize) -> Self {
+        Self {
+            pending: VecDeque::new(),
+            state,
+            batch_gate: Some(Arc::new(BatchGate {
+                count: Mutex::new(0),
+                ready: Condvar::new(),
+                expected,
+            })),
         }
     }
 }
@@ -65,6 +85,13 @@ impl Transport for FakeTransport {
                 response.extend_from_slice(&(dap.len() as u16).to_le_bytes());
                 response.extend_from_slice(dap);
                 self.pending.push_back(response);
+                if let Some(gate) = &self.batch_gate {
+                    let mut count = gate.count.lock().unwrap();
+                    *count += 1;
+                    if *count >= gate.expected {
+                        gate.ready.notify_all();
+                    }
+                }
             }
             [0x87, 2, slot] => {
                 self.state.lock().unwrap().closed_slots.push(*slot);
@@ -80,6 +107,20 @@ impl Transport for FakeTransport {
     }
 
     fn recv(&mut self, _timeout: Duration) -> xrdap::Result<Vec<u8>> {
+        if let Some(gate) = &self.batch_gate {
+            let count = gate.count.lock().unwrap();
+            let (count, _) = gate
+                .ready
+                .wait_timeout_while(count, Duration::from_millis(500), |count| {
+                    *count < gate.expected
+                })
+                .unwrap();
+            if *count < gate.expected {
+                return Err(xrdap::Error::Timeout(
+                    "USB batch did not submit four requests before recv".into(),
+                ));
+            }
+        }
         self.pending
             .pop_front()
             .ok_or_else(|| xrdap::Error::Timeout("no fake response queued".into()))
@@ -229,10 +270,49 @@ fn manage(stream: &mut TcpStream, action: &str, slot: Option<u8>, alias: &str) -
 }
 
 #[test]
+fn pipelined_same_slot_dap_requests_are_batched_and_answered_in_order() {
+    let fake = Arc::new(Mutex::new(FakeState::default()));
+    let transport = FakeTransport::with_batch_gate(Arc::clone(&fake), 4);
+    let (core_tx, _core_thread) = spawn_core(transport, 2, 4, Duration::from_secs(1));
+    let auth = AuthStore::load(None, Some("123456"), false, None).unwrap();
+    let shared = Arc::new(SharedState::new(auth, core_tx, true));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    {
+        let shared = Arc::clone(&shared);
+        let shutdown = Arc::clone(&shutdown);
+        thread::spawn(move || serve(listener, shared, shutdown).unwrap());
+    }
+
+    let mut client = TcpStream::connect(address).unwrap();
+    let paired = hello(&mut client, "123456", "");
+    assert!(paired.ok);
+    assert!(lease(&mut client, 0).ok);
+    for marker in 1_u8..=4 {
+        write_frame(&mut client, FrameType::Dap, &[0, 0x05, marker]).unwrap();
+    }
+    for marker in 1_u8..=4 {
+        let answer = read_frame(&mut client).unwrap().unwrap();
+        assert_eq!(answer.kind, FrameType::DapResponse);
+        assert_eq!(answer.payload, [0, 0x05, marker]);
+    }
+    drop(client);
+    for _ in 0..50 {
+        if fake.lock().unwrap().closed_slots.contains(&0) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    shutdown.store(true, Ordering::Release);
+    assert_eq!(fake.lock().unwrap().forwarded.len(), 4);
+}
+
+#[test]
 fn authenticated_clients_hold_separate_slots_and_forward_interleaved_dap() {
     let fake = Arc::new(Mutex::new(FakeState::default()));
     let transport = FakeTransport::new(Arc::clone(&fake));
-    let (core_tx, _core_thread) = spawn_core(transport, 2, Duration::from_secs(1));
+    let (core_tx, _core_thread) = spawn_core(transport, 2, 1, Duration::from_secs(1));
     let auth = AuthStore::load(None, Some("123456"), false, None).unwrap();
     let shared = Arc::new(SharedState::new(auth, core_tx, true));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -345,7 +425,7 @@ fn uart(stream: &mut TcpStream, slot: u8, request: &[u8]) -> Vec<u8> {
 fn same_slot_clients_queue_in_fifo_order_and_hand_off_after_release() {
     let fake = Arc::new(Mutex::new(FakeState::default()));
     let transport = FakeTransport::new(Arc::clone(&fake));
-    let (core_tx, _core_thread) = spawn_core(transport, 2, Duration::from_secs(1));
+    let (core_tx, _core_thread) = spawn_core(transport, 2, 1, Duration::from_secs(1));
     let auth = AuthStore::load(None, Some("123456"), false, None).unwrap();
     let shared = Arc::new(SharedState::new(auth, core_tx, true));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -453,7 +533,7 @@ fn same_slot_clients_queue_in_fifo_order_and_hand_off_after_release() {
 fn uart_waits_for_same_slot_dap_but_runs_on_another_slot() {
     let fake = Arc::new(Mutex::new(FakeState::default()));
     let transport = FakeTransport::new(Arc::clone(&fake));
-    let (core_tx, _core_thread) = spawn_core(transport, 2, Duration::from_secs(1));
+    let (core_tx, _core_thread) = spawn_core(transport, 2, 1, Duration::from_secs(1));
     let auth = AuthStore::load(None, Some("123456"), false, None).unwrap();
     let shared = Arc::new(SharedState::new(auth, core_tx, true));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -6,14 +6,6 @@ pub enum TrafficClass {
     Bulk,
 }
 
-pub fn classify_dap(request: &[u8]) -> TrafficClass {
-    if request.first() == Some(&0x06) && request.len() > 6 {
-        TrafficClass::Bulk
-    } else {
-        TrafficClass::Interactive
-    }
-}
-
 #[derive(Debug)]
 pub struct FairQueue<T> {
     interactive: VecDeque<T>,
@@ -60,6 +52,30 @@ impl<T> FairQueue<T> {
         self.interactive_streak = self.interactive_streak.min(self.interactive_burst - 1);
     }
 
+    /// Remove up to `limit` queued entries matching `predicate`, preserving relative order in
+    /// each traffic class. This is used to coalesce same-slot DAP packets into one USB/radio
+    /// pipeline burst without moving a different slot or control operation ahead of it.
+    pub fn take_matching<F>(&mut self, limit: usize, predicate: F) -> Vec<T>
+    where
+        F: Fn(&T) -> bool,
+    {
+        let mut out = Vec::with_capacity(limit.min(self.len()));
+        while out.len() < limit {
+            if let Some(index) = self.interactive.iter().position(&predicate) {
+                out.push(
+                    self.interactive
+                        .remove(index)
+                        .expect("matched interactive entry"),
+                );
+            } else if let Some(index) = self.bulk.iter().position(&predicate) {
+                out.push(self.bulk.remove(index).expect("matched bulk entry"));
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
     pub fn pop(&mut self) -> Option<T> {
         if self.bulk.is_empty() {
             self.interactive_streak = 0;
@@ -98,8 +114,21 @@ mod tests {
     }
 
     #[test]
-    fn block_transfer_is_bulk_class() {
-        assert_eq!(classify_dap(&[0x06, 0, 1, 2, 0, 0, 1, 2]), TrafficClass::Bulk);
-        assert_eq!(classify_dap(&[0x05, 0, 1]), TrafficClass::Interactive);
+    fn take_matching_removes_only_the_requested_slot_in_order() {
+        let mut queue = FairQueue::new(4);
+        for (class, value) in [
+            (TrafficClass::Bulk, (2u8, 1u8)),
+            (TrafficClass::Interactive, (3, 9)),
+            (TrafficClass::Bulk, (2, 2)),
+            (TrafficClass::Interactive, (2, 3)),
+            (TrafficClass::Interactive, (4, 7)),
+        ] {
+            queue.push(class, value);
+        }
+        queue.pop();
+        let taken = queue.take_matching(2, |(slot, _)| *slot == 2);
+        assert_eq!(taken, vec![(2, 3), (2, 1)]);
+        assert_eq!(queue.pop(), Some((4, 7)));
+        assert_eq!(queue.pop(), Some((2, 2)));
     }
 }

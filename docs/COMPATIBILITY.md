@@ -25,6 +25,8 @@ KittyLink 当前完整打通的是 **OpenOCD 虚拟 CMSIS-DAP TCP 路径**，不
   无驱动时仍可使用本地 Raw UART TCP 与 MCP 工具。
 - 串口与烧录/调试/RTT/采样仲裁：同一槽位有 DAP 活动时串口返回 WAIT 并退避，
   不抢占、不打断；不同槽位互不阻塞。
+- 端到端 4 深度 DAP 流水线：OpenOCD DAPP v1、EmberProbe KLY1 连接、网关同槽 USB
+  批处理和发送端异步 `0x87` Hub 队列贯通；发送端能力位 bit10 缺失时自动退回单包。
 
 ## 有限制或尚未适配
 
