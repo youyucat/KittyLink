@@ -34,6 +34,7 @@ class Service
   bool ApRead(uint8_t addr, uint32_t& val);
   bool MemWrite32(uint32_t addr, uint32_t val);
   bool MemRead32(uint32_t addr, uint32_t& val);
+  bool FlushApWrites();
   bool MemWriteBlock32(uint32_t addr, const uint8_t* data, uint32_t bytes);
   bool WriteCoreReg(uint32_t reg_idx, uint32_t val);
   bool WaitLoaderIdle(uint32_t timeout_ms, uint32_t& status_out);

@@ -3,7 +3,7 @@
  *
  * SRAM Layout (0x20000000):
  *   0x20000000 .. 0x2000003F : Control Block (kf_ctrl_t, 64 bytes)
- *   0x20000040 .. 0x200007FF : Position-independent Thumb-2 code (this file)
+ *   0x20000060 .. 0x200007FF : Position-independent Thumb-2 code (this file, entry at 0x20000060)
  *   0x20000800 .. 0x20000FFF : Stack (2 KB, SP = 0x20001000)
  *   0x20001000 .. 0x20002FFF : Ping buffer (8 KB)
  *   0x20003000 .. 0x20004FFF : Pong buffer (8 KB)
@@ -134,7 +134,19 @@ void kitty_flashloader_entry(void)
         }
         else if (cmd == 3U)
         {
-            /* 32-bit parallel program + inline hardware CRC32 verification */
+            /* 32-bit parallel program + hardware CRC32 verification.
+             *
+             * 1. Skip words whose source AND current Flash content are both 0xFFFFFFFF:
+             *    erased words need no programming cycle (PSIZE=x32 is the 2.7-3.6 V
+             *    hardware limit; skipping saves tPROG on sparse/LZ4-padded images).
+             *    Reading dst[i] first keeps verification honest: a word is only skipped
+             *    when Flash really already holds 0xFFFFFFFF, so stale non-erased data is
+             *    still detected by the CRC below.
+             * 2. Wait for BSY after every written word (hardware requirement), but move
+             *    the read-back verification out of the program loop: after the burst is
+             *    done, stream every word back from Flash into the hardware CRC unit in
+             *    one tight loop, avoiding interleaved Flash read stalls per word.
+             */
             uint32_t dst_addr = CTRL->prog_addr;
             uint32_t src_addr = CTRL->prog_src;
             uint32_t words = CTRL->prog_len >> 2;
@@ -146,13 +158,21 @@ void kitty_flashloader_entry(void)
             for (uint32_t i = 0U; i < words; ++i)
             {
                 uint32_t w = src[i];
+                if (w == 0xFFFFFFFFU && dst[i] == 0xFFFFFFFFU)
+                {
+                    continue;
+                }
                 dst[i] = w;
                 __asm volatile("dsb" ::: "memory");
                 flash_wait_busy();
-                CRC_DR = dst[i]; /* Read back from Flash directly into hardware CRC32 */
             }
             err = (FLASH_SR & FLASH_SR_ERRS);
             FLASH_CR = 0U;
+            __asm volatile("dsb" ::: "memory");
+            for (uint32_t i = 0U; i < words; ++i)
+            {
+                CRC_DR = dst[i]; /* Read back from Flash directly into hardware CRC32 */
+            }
             CTRL->crc_out = CRC_DR;
         }
         else if (cmd == 4U)

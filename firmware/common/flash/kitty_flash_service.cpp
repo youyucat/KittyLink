@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "esp_heap_caps.h"
+#include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "stm32f4_flashloader_bin.hpp"
 
@@ -142,8 +143,20 @@ bool Service::MemRead32(uint32_t addr, uint32_t& val)
   return ApWrite(0x04U, addr) && ApRead(0x0CU, val);
 }
 
+bool Service::FlushApWrites()
+{
+  // Reading DP RDBUFF waits for all posted AP writes to complete on the AHB bus, so
+  // the Flashloader cannot observe the command word before the data it points at.
+  uint32_t dummy = 0U;
+  return DpRead(0x0CU, dummy);
+}
+
 bool Service::MemWriteBlock32(uint32_t addr, const uint8_t* data, uint32_t bytes)
 {
+  // CSW was programmed with AddrInc=1 (0x23000012) in AttachLoad, so the MEM-AP
+  // auto-increments TAR after every DRW write and wraps inside the 1 KB page. Writing
+  // TAR once per page and then streaming DRW words halves the number of SWD packets
+  // per word compared with re-writing TAR for every word.
   uint32_t off = 0U;
   while (off < bytes)
   {
@@ -167,7 +180,7 @@ bool Service::MemWriteBlock32(uint32_t addr, const uint8_t* data, uint32_t bytes
     }
     off += chunk;
   }
-  return true;
+  return FlushApWrites();
 }
 
 bool Service::WriteCoreReg(uint32_t reg_idx, uint32_t val)
@@ -205,6 +218,10 @@ bool Service::WaitLoaderIdle(uint32_t timeout_ms, uint32_t& status_out)
     {
       return MemRead32(kCtrlAddr + kCtrlStatusOff, status_out);
     }
+    // The loader can stay busy for tens of milliseconds (8 KB program = ~32 ms, sector
+    // erase = ~1 s). Polling via SWD in a tight loop only burns core 1 and SWD cycles;
+    // a short backoff keeps the bus quiet with negligible added completion latency.
+    esp_rom_delay_us(50);
   }
   return false;
 }
@@ -424,10 +441,14 @@ bool Service::HandleWriteChunk(const uint8_t* req, uint16_t len, uint8_t* resp, 
     }
   }
 
-  if (!MemWrite32(kCtrlAddr + kCtrlProgAddrOff, dst_addr) ||
-      !MemWrite32(kCtrlAddr + kCtrlProgSrcOff, slot_addr) ||
-      !MemWrite32(kCtrlAddr + kCtrlProgLenOff, raw_len) ||
-      !MemWrite32(kCtrlAddr + kCtrlCmdOff, 3U))
+  // prog_addr/prog_src/prog_len are contiguous in the control block: write them as one
+  // auto-incrementing block instead of three separate TAR+DRW pairs.
+  uint8_t prog_args[12];
+  WriteLe32(prog_args + 0U, dst_addr);
+  WriteLe32(prog_args + 4U, slot_addr);
+  WriteLe32(prog_args + 8U, raw_len);
+  if (!MemWriteBlock32(kCtrlAddr + kCtrlProgAddrOff, prog_args, sizeof(prog_args)) ||
+      !MemWrite32(kCtrlAddr + kCtrlCmdOff, 3U) || !FlushApWrites())
   {
     resp[1] = static_cast<uint8_t>(Status::kSwdFail);
     out = 2U;
