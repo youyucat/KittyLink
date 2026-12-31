@@ -162,13 +162,13 @@ Get-FileHash host\bin\kittylink-gateway.exe -Algorithm SHA256
 三台电脑都需要安装带 KittyLink 适配的 EmberProbe 插件。当前发布包为：
 
 ```text
-KittyLink-EmberProbe-0.9.18-win32-x64.vsix
+KittyLink-EmberProbe-0.9.21-win32-x64.vsix
 ```
 
 在 VS Code 中安装：
 
 ```powershell
-code --install-extension KittyLink-EmberProbe-0.9.18-win32-x64.vsix
+code --install-extension KittyLink-EmberProbe-0.9.21-win32-x64.vsix
 ```
 
 也可以在 VS Code 扩展面板中使用“从 VSIX 安装”，然后重载窗口。
@@ -336,12 +336,19 @@ GND       -> 目标 GND
 ### 2. 创建真实虚拟 COM
 
 1. 在电脑 B/C 连接 KittyLink 槽位。
-2. 在 KittyLink 卡片点击“安装/配置虚拟串口”。
+2. 在 KittyLink 卡片点击“创建 VOFA/Agent 虚拟 COM”。
 3. 确认下载官方签名的 com0com 3.0.0.0，并在 Windows UAC 提示中允许一次管理员授权。
 4. 插件会创建一对 COM 端口，并显示：
-   - Agent 使用的 COM 口；
+   - VOFA、外部串口工具和 Agent 使用的外部 COM 口；
    - EmberProbe 内部桥接使用的 COM 口。
-5. Agent、串口终端或 pyserial 打开**面板显示的 Agent COM 口**即可读取目标日志和发送数据。
+5. VOFA、串口调试助手、pyserial 或 Agent 打开面板显示的**外部 COM 口**
+   （`clientPort`），即可像使用真实发送端串口一样读取日志和发送数据。
+6. 不要打开 EmberProbe 内部 COM 口（`bridgePort`）。面板上的“复制 COM 口”
+   会复制供外部工具使用的外部 COM 口。
+
+VOFA 直接选择该 COM 口即可，不需要改走 UART TCP。目标串口参数仍由 KittyLink 面板配置，
+VOFA 中选择相同参数即可；在 VOFA 中修改波特率不会同步修改接收端 UART1。
+使用期间 VS Code 扩展需要保持运行，同一个外部 COM 口同一时间只能由一个外部程序打开。
 
 虚拟 COM 是字节流级串口，适合日志、命令行和 Agent 实时读取。它不提供物理 UART 的全部 Modem
 控制线、RTS/CTS 硬件流控、Break 和 UART 错误状态。
@@ -405,7 +412,7 @@ A 完成烧录后点击已连接槽位即可让出，B 会自动接入，之后 
 | 无法选择 KittyLink 虚拟探针 | 确认电脑 B/C 已连接接收端，硬件后端为 OpenOCD，并重载 VS Code |
 | OpenOCD 报 `unable to find a matching CMSIS-DAP device` | 当前不是 KittyLink 本地 TCP 桥路径；确认驱动/固件/OpenOCD 版本，重新连接槽位，不要误把它归因于电脑 B/C 没有插 USB 探针 |
 | 烧录失败 | 检查目标供电、SWD 接线、槽位在线、没有其他电脑占用；确认插件使用自带 OpenOCD 和 CMSIS-DAP TCP 补丁 |
-| 虚拟 COM 没出现 | 点击“安装/配置虚拟串口”，完成 UAC；或查看设备管理器中的 com0com 端口；也可以先用 Raw UART TCP / MCP |
+| 虚拟 COM 没出现 | 点击“创建 VOFA/Agent 虚拟 COM”，完成 UAC；或查看设备管理器中的 com0com 端口；也可以先用 Raw UART TCP / MCP |
 | 串口没有输出或乱码 | 检查 TX/RX 交叉、共地；在 KittyLink 面板或 `uart_configure` 设置正确波特率、数据位、校验和停止位 |
 | 串口状态显示等待 | 同一槽位正在烧录、调试、RTT 或采样；这是正常仲裁，等当前操作结束会自动恢复 |
 | 无线和 Wi-Fi 能不能同时用 | 不能。RadioLink 镜像和 Wi-Fi 镜像是互斥备用模式，需要重新烧录镜像切换 |

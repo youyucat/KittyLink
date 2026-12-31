@@ -252,7 +252,7 @@ python -m esptool --chip esp32s3 -p COM5 -b 460800 `
 “MCU 配置 → 硬件后端”选择 **OpenOCD**。
 
 ```powershell
-code --install-extension KittyLink-EmberProbe-0.9.18-win32-x64.vsix
+code --install-extension KittyLink-EmberProbe-0.9.21-win32-x64.vsix
 ```
 
 ### 3. 配置电脑 A 的发送端网关
@@ -298,8 +298,9 @@ K-B / GPIO21；K-A / GPIO0 仅用于下载模式。
 - 烧录、OpenOCD 调试、RTT、采样、外设和 RTOS：使用 EmberProbe 原有入口。
 - 目标 UART：在 KittyLink 卡片配置参数，或由 Agent 调用 `uart_configure`、`uart_read`、
   `uart_write` 等 MCP 工具。
-- 真实虚拟 COM：在电脑 B 或 C 点击“安装/配置虚拟串口”，然后让 Agent 或串口工具打开
-  插件显示的 **Agent COM 口**。
+- 真实虚拟 COM：在电脑 B 或 C 点击“创建 VOFA/Agent 虚拟 COM”，然后让 VOFA、
+  外部串口工具或 Agent 打开插件显示的 **外部 COM 口**。插件内部占用另一端 COM，
+  无需把 VOFA 改成 TCP。
 - 无驱动备用方式：使用插件显示的本地 Raw UART TCP 地址。
 
 ## 并发与性能说明

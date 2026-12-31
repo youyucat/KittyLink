@@ -21,6 +21,7 @@ KittyLink 当前完整打通的是 **OpenOCD 虚拟 CMSIS-DAP TCP 路径**，不
 - 目标 UART / 日志：0x88 按槽位读写接收端 UART1，网关 KLY1 UART 帧与插件
   `uart_status/read/write/configure/close` MCP 工具共用同一通道。
 - 远程虚拟 COM：Windows 下可安装官方签名 com0com 3.0.0.0，生成真实 COM 端口对；
+  VOFA、外部串口工具和 Agent 打开面板显示的外部 COM 口，插件内部使用另一端桥接口；
   无驱动时仍可使用本地 Raw UART TCP 与 MCP 工具。
 - 串口与烧录/调试/RTT/采样仲裁：同一槽位有 DAP 活动时串口返回 WAIT 并退避，
   不抢占、不打断；不同槽位互不阻塞。
