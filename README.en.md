@@ -28,6 +28,9 @@ across multiple hosts:
 - The KLY1 TCP gateway protocol, fair scheduling and LAN reconnect.
 - A four-deep DAP pipeline spanning OpenOCD DAPP v1, the plugin connection, gateway USB
   batching and the transmitter `0x87` Hub async queue.
+- **v0.3.0 Native `0x8A` KittyFlash edge programmer**: runs a 416 B STM32F407/F427 (up to 2 MB
+  Dual-Bank) SRAM flashloader with hardware CRC32 sector-level incremental skip, 8 KB Ping-Pong
+  double buffering, adaptive LZ4 compression and non-blocking async erase polling.
 - A loopback fast path, local CMSIS-DAP TCP probe bridge and managed physical-probe policy.
 - Per-slot target UART, virtual COM, Raw UART TCP and Agent UART MCP tools.
 
@@ -61,6 +64,17 @@ current holder disconnects or yields.
 - `0x87` Hub forwarding with independent per-slot DAP sessions.
 - Four-deep end-to-end DAP pipelining across DAPP v1, KLY1 TCP, gateway USB batching and the
   transmitter Hub queue, with automatic single-packet fallback for older firmware.
+- **Native `0x8A` KittyFlash edge programmer (new in v0.3.0)**:
+  - 416 B position-independent STM32F407/F427 2 MB Dual-Bank (up to 24 sectors, Bank 2 `SNB = s + 4`)
+    SRAM flashloader with `cpsid i`, clean `VC_CORERESET` + `SYSRESETREQ` reset-halt and watchdog freeze.
+  - Per-sector hardware CRC32 incremental diff (skips unchanged sectors completely) + erased
+    `0xFFFFFFFF` word skip + post-block burst hardware CRC32 verification.
+  - 4-deep pipelined `WRITE_CHUNK` streaming, 8 KB Ping/Pong double buffering, MEM-AP TAR
+    auto-incrementing SWD block writes, adaptive LZ4 heap negotiation (`8K -> 4K -> 2K -> raw`),
+    and non-blocking `0x8A 0x05/0x06` async erase polling.
+  - Built directly into **EmberProbe one-click flash** (`emberprobe.kittyLink.fastFlash`, with
+    seamless OpenOCD fallback for non-STM32F4 targets or legacy receivers), plus standalone
+    `kittylink-flash` CLI (`--dry-bench`, `--slots` batch flashing).
 - `kittylink-gateway` with pairing codes, persistent tokens, slot leases, FIFO handoff and fair scheduling.
 - EmberProbe virtual CMSIS-DAP TCP probe reusing OpenOCD flash, GDB, RTT, sampling, peripherals and RTOS.
 - `0x88` target UART command over the Hub, using receiver UART1 (TX GPIO42 / RX GPIO41).

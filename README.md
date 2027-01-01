@@ -25,6 +25,7 @@ KittyLink 建立在 XR-DAP 开源生态的 CMSIS-DAP、SWD、RadioLink 等基础
 - 客户端认证、独占活动租约、FIFO 排队和自动交接。
 - KLY1 TCP 网关协议、公平调度和局域网重连。
 - 插件、KLY1 连接、网关 USB 和发送端 `0x87` Hub 端到端 4 深度 DAP 流水线。
+- **v0.3.0 原生 `0x8A` KittyFlash 边缘极速烧录**：将 416 B STM32F407/F427（最高 2 MB 双 Bank）Flashloader 下沉至目标片内 SRAM，结合片上硬件 CRC32 扇区增量跳擦、Ping-Pong 双缓冲、自适应 LZ4 压缩与异步擦除轮询，实测无线烧录达到 STM32F4 Flash 物理编程极限。
 - 本机 `127.0.0.1` 直连、本地 CMSIS-DAP TCP 探针桥和物理探针托管。
 - 按槽位访问目标 UART、虚拟 COM、Raw UART TCP 和 Agent 串口 MCP。
 
@@ -60,6 +61,11 @@ KittyLink 自己的网关、固件产物、插件资源和用户文档统一使�
 - `0x87` 多槽 Hub：每个槽位保留独立 DAP 会话、SWD 时钟和远端状态。
 - 4 深度 DAP 流水线：OpenOCD DAPP v1、插件连接、网关 USB 批处理和发送端 Hub 异步队列
   贯通，旧固件通过能力位自动退回单包模式。
+- **原生 `0x8A` KittyFlash 边缘极速烧录（v0.3.0 新增）**：
+  - 416 B STM32F407/F427 2 MB 双 Bank（最多 24 扇区，Bank 2 `SNB = s + 4`）片内 SRAM Flashloader，入口 `cpsid i` 屏蔽中断 + 干净 `DEMCR.VC_CORERESET` / `AIRCR.SYSRESETREQ` 复位挂起 + 冻结看门狗。
+  - 硬件 CRC32 全扇区扫描实现**扇区级增量跳擦**（未改动扇区 0 擦除、0 传输、0 编程）+ 全 `0xFFFFFFFF` 空字跳过编程。
+  - 4 深度在途流水线 + 8 KB Ping/Pong 双缓冲并行 + MEM-AP `TAR` 自增 SWD 块写 + 自适应堆协商 LZ4 压缩（`8 KB → 4 KB → 2 KB → 直传`）+ 非阻塞 `0x8A 0x05/0x06` 异步擦除轮询。
+  - 已内置集成至 **EmberProbe 一键烧录**（`emberprobe.kittyLink.fastFlash`，默认开启，非 STM32F4 或旧接收端自动无感回退 OpenOCD），同时提供独立 CLI `kittylink-flash`（支持 `--dry-bench` 与 `--slots 0,1,2` 多槽位批量烧录）。
 - `kittylink-gateway`：独占发送端 USB，提供 TCP 网关、认证令牌、槽位租约和公平调度。
 - 同槽位 FIFO 排队与自动交接：A 正在烧录时 B、C 可以排队，A 让出后 B 接入，B 让出后 C 接入。
 - 单电脑多槽接入：同一台电脑可同时持有多个接收端的虚拟探针，不需要为每个接收端准备物理探针。
