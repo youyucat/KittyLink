@@ -1,5 +1,36 @@
 # Changelog
 
+## v0.3.0 - 2027-01-01
+
+### Features
+
+- Add native `0x8A` KittyFlash edge programming protocol on ESP32-S3 RadioLink receivers
+  (mounted on the unused `SetExtraCommand` vendor slot in Radio mode with zero upstream
+  `xrdap-core` changes and zero IRAM growth).
+- Add a 416-byte position-independent STM32F407/F427 2 MB Dual-Bank SRAM flashloader
+  (`stm32f4_flashloader.c` + `stm32f4_flashloader.ld` + `scripts/build-flashloader.py`):
+  - Per-sector hardware CRC32 scan across up to 24 sectors (Bank 1: 0..11, Bank 2: 12..23 with
+    `SNB = s + 4`) for sector-level incremental skip.
+  - 32-bit parallel programming (`PSIZE=x32`) with erased `0xFFFFFFFF` word skip, Ping/Pong
+    8 KB SRAM double buffering, and post-block burst hardware CRC32 read-back verification.
+  - Immediate `cpsid i` interrupt masking at entry, paired with clean `DEMCR.VC_CORERESET` +
+    `AIRCR.SYSRESETREQ` post-reset halt and `DBGMCU_APB1_FZ` watchdog freeze on attach.
+- Add `0x8A 0x05 ERASE_MASK32` (24-sector mask + async flag) and non-blocking `0x8A 0x06
+  POLL_STATUS` so multi-sector erases never hit RadioLink's 1.0 s exchange budget.
+- Add adaptive heap negotiation (`8 KB -> 4 KB -> 2 KB -> 0 B` raw fallback) for the LZ4
+  decompression buffer on ESP32-S3.
+- Add MEM-AP TAR auto-incrementing SWD block writes (`MemWriteBlock32` + DP `RDBUFF` flush)
+  and transient SWD error recovery (`DP ABORT` clear + retry).
+- Add `kittylink-flash` Rust CLI with `--dry-bench`, 4-deep pipelined `WRITE_CHUNK` streaming,
+  and `--slots` multi-slot batch flashing.
+
+### Validation
+
+- Verified on real Horco DAP_HS ESP32-S3 + STM32F4 hardware via EmberProbe one-click flash:
+  clean reset-halt, hardware CRC32 incremental skip, erase/program/verify, and instant reset-run.
+- C++ protocol/layout tests (3/3), Rust `kittylink-gateway` + `kittylink-flash` tests (4/4),
+  and ESP-IDF v5.5.6 `radio` + `wifi` firmware builds all pass.
+
 ## v0.2.0 - 2026-12-31
 
 ### Performance

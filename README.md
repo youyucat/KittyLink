@@ -1,6 +1,6 @@
 # KittyLink
 
-> 当前发布版本：`v0.2.0`
+> 当前发布版本：`v0.3.0`
 
 KittyLink 是一套基于 **Horco DAP_HS ESP32-S3** 的一主多从无线调试方案：
 

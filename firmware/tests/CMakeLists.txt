@@ -55,6 +55,7 @@ set(XRDAP_ESP_TEST_SOURCES
     test_timer_deadline.cpp
     test_uart_router.cpp
     test_target_uart_protocol.cpp
+    test_kitty_flash_protocol.cpp
     ${COMMON}/console/console_core.cpp
     ${COMMON}/net/wifi_command.cpp
     ${COMMON}/probe/control_handler.cpp
@@ -66,6 +67,7 @@ add_executable(kittylink_firmware_tests ${XRDAP_ESP_TEST_SOURCES})
 target_include_directories(kittylink_firmware_tests PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}
     ${COMMON}/console
+    ${COMMON}/flash
     ${COMMON}/net
     ${COMMON}/probe
     ${COMMON}/serial

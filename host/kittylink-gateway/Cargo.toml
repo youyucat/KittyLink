@@ -1,13 +1,18 @@
 [package]
 name = "kittylink-gateway"
 description = "KittyLink USB-to-LAN gateway for multi-client wireless debug slots"
-version = "0.2.0"
+version = "0.3.0"
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
 name = "kittylink-gateway"
 path = "src/main.rs"
+doc = false
+
+[[bin]]
+name = "kittylink-flash"
+path = "src/kitty_flash_main.rs"
 doc = false
 
 [dependencies]
