@@ -3,11 +3,13 @@
 //
 // 请求格式（单包 <= 1019 B，与 0x87 Hub 上限兼容）：
 //   0x8A 0x00                                              HELLO：查能力
-//   0x8A 0x01 swd_khz:u16 sector_count:u8                  ATTACH_LOAD：连SWD+灌356B Flashloader+扫12扇区硬件CRC32
-//   0x8A 0x02 erase_mask:u16                               ERASE_MASK：仅擦除CRC变动扇区（S3本地轮询完成）
+//   0x8A 0x01 swd_khz:u16 sector_count:u8                  ATTACH_LOAD：连SWD+灌Flashloader+扫<=24扇区硬件CRC32
+//   0x8A 0x02 erase_mask:u16                               ERASE_MASK：同步擦除前12扇区（向后兼容）
 //   0x8A 0x03 addr:u32 flags:u8 raw_len:u16 pay_len:u16 payload...
 //                                                          WRITE_CHUNK：写入一块（flags bit0=LZ4压缩；S3解压+PingPong流水线写）
 //   0x8A 0x04 reset_run:u8                                 FINISH_VERIFY：等末块完成+读4B硬件CRC32+可选复位运行
+//   0x8A 0x05 erase_mask:u32 flags:u8                      ERASE_MASK32：24扇区双Bank擦除（flags bit0=异步，配合0x06轮询）
+//   0x8A 0x06                                              POLL_STATUS：非阻塞查询loader是否仍在擦/写（避免超过RadioLink 1s预算）
 //
 // 响应格式：
 //   hello:   [0x8A, status, ver, flags, max_payload:u16, slot_size:u16]
@@ -30,8 +32,12 @@ inline constexpr uint32_t kFeature = 0x0800U;  // bit11: KittyFlash native 0x8A
 inline constexpr uint8_t kCapLz4 = 0x01U;
 inline constexpr uint8_t kCapHwCrc = 0x02U;
 inline constexpr uint8_t kCapPingPong = 0x04U;
-inline constexpr uint8_t kCapAll = kCapLz4 | kCapHwCrc | kCapPingPong;
+inline constexpr uint8_t kCapDualBank = 0x08U;
+inline constexpr uint8_t kCapAsyncErase = 0x10U;
+inline constexpr uint8_t kCapAll =
+    kCapLz4 | kCapHwCrc | kCapPingPong | kCapDualBank | kCapAsyncErase;
 
+inline constexpr uint8_t kMaxSectors = 24U;         // STM32F427 2 MB Dual Bank (12 + 12)
 inline constexpr uint16_t kMaxChunkPayload = 960U;  // 11B hdr + 960B <= 1019B Hub limit
 inline constexpr uint16_t kMaxRawChunk = 8192U;     // Matches STM32F4 Ping/Pong slot size
 
@@ -42,6 +48,8 @@ enum class Op : uint8_t
   kEraseMask = 0x02U,
   kWriteChunk = 0x03U,
   kFinishVerify = 0x04U,
+  kEraseMask32 = 0x05U,
+  kPollStatus = 0x06U,
 };
 
 enum class Status : uint8_t
@@ -57,6 +65,7 @@ enum class Status : uint8_t
 
 inline constexpr uint8_t kWriteFlagLz4 = 0x01U;
 inline constexpr uint8_t kWriteFlagResetCrc = 0x02U;
+inline constexpr uint8_t kEraseFlagAsync = 0x01U;
 
 inline uint16_t ReadLe16(const uint8_t* p)
 {
@@ -133,6 +142,16 @@ inline bool RequestLength(const uint8_t* req, uint16_t avail, uint16_t& len)
         return false;
       }
       len = 3U;
+      return true;
+    case Op::kEraseMask32:
+      if (avail < 7U)
+      {
+        return false;
+      }
+      len = 7U;
+      return true;
+    case Op::kPollStatus:
+      len = 2U;
       return true;
     default:
       return false;

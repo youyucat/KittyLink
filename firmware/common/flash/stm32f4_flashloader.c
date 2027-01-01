@@ -2,15 +2,15 @@
  * STM32F407 / F427 Position-Independent High-Speed Flashloader (KittyFlash 0x8A)
  *
  * SRAM Layout (0x20000000):
- *   0x20000000 .. 0x2000003F : Control Block (kf_ctrl_t, 64 bytes)
- *   0x20000060 .. 0x200007FF : Position-independent Thumb-2 code (this file, entry at 0x20000060)
+ *   0x20000000 .. 0x2000007F : Control Block (kf_ctrl_t, 128 bytes, up to 24 sectors / 2 MB)
+ *   0x20000080 .. 0x200007FF : Position-independent Thumb-2 code (this file, entry at 0x20000080)
  *   0x20000800 .. 0x20000FFF : Stack (2 KB, SP = 0x20001000)
  *   0x20001000 .. 0x20002FFF : Ping buffer (8 KB)
  *   0x20003000 .. 0x20004FFF : Pong buffer (8 KB)
  *
  * Commands (written to ctrl->cmd by ESP32-S3 over SWD, cleared to 0 when done):
- *   1 = CRC32 scan of up to 12 STM32F4 sectors (writes ctrl->sector_crc[0..11])
- *   2 = Erase sectors indicated by ctrl->erase_mask (bits 0..11)
+ *   1 = CRC32 scan of up to 24 STM32F4 sectors (writes ctrl->sector_crc[0..23])
+ *   2 = Erase sectors indicated by ctrl->erase_mask (bits 0..23; Bank 2 uses SNB=s+4)
  *   3 = Program Ping/Pong slot (addr=ctrl->prog_addr, len=ctrl->prog_len,
  *       src=ctrl->prog_src), 32-bit parallel PSIZE=x32 + hardware CRC32 accumulation
  *   4 = Reset hardware CRC32 unit (DR=0xFFFFFFFF)
@@ -40,13 +40,13 @@ typedef struct
 {
     volatile uint32_t cmd;          /* +0x00: 0=idle, 1=crc_scan, 2=erase, 3=prog, 4=crc_reset */
     volatile uint32_t status;       /* +0x04: 0=ok, non-zero=FLASH_SR error bits */
-    volatile uint32_t erase_mask;   /* +0x08: bit i -> erase sector i (0..11) */
-    volatile uint32_t prog_addr;    /* +0x0C: destination Flash address (4-byte aligned) */
-    volatile uint32_t prog_src;     /* +0x10: source SRAM buffer address */
-    volatile uint32_t prog_len;     /* +0x14: byte count (multiple of 4) */
-    volatile uint32_t crc_out;      /* +0x18: accumulated hardware CRC32 */
-    volatile uint32_t sector_count; /* +0x1C: number of sectors to scan (<=12) */
-    volatile uint32_t sector_crc[12]; /* +0x20..+0x4F: per-sector hardware CRC32 */
+    volatile uint32_t erase_mask;     /* +0x08: bit i -> erase sector i (0..23) */
+    volatile uint32_t prog_addr;      /* +0x0C: destination Flash address (4-byte aligned) */
+    volatile uint32_t prog_src;       /* +0x10: source SRAM buffer address */
+    volatile uint32_t prog_len;       /* +0x14: byte count (multiple of 4) */
+    volatile uint32_t crc_out;        /* +0x18: accumulated hardware CRC32 */
+    volatile uint32_t sector_count;   /* +0x1C: number of sectors to scan (<=24) */
+    volatile uint32_t sector_crc[24]; /* +0x20..+0x7F: per-sector hardware CRC32 */
 } kf_ctrl_t;
 
 #define CTRL ((kf_ctrl_t *)0x20000000U)
@@ -69,9 +69,11 @@ static inline void flash_unlock(void)
 
 static inline uint32_t sector_size_bytes(uint32_t idx)
 {
-    if (idx < 4U)
+    /* Bank 1 (0..11) and Bank 2 (12..23) share identical 4x16K + 1x64K + 7x128K layout. */
+    uint32_t m = (idx >= 12U) ? (idx - 12U) : idx;
+    if (m < 4U)
         return 16U * 1024U;
-    if (idx == 4U)
+    if (m == 4U)
         return 64U * 1024U;
     return 128U * 1024U;
 }
@@ -79,6 +81,8 @@ static inline uint32_t sector_size_bytes(uint32_t idx)
 __attribute__((section(".entry"), noreturn))
 void kitty_flashloader_entry(void)
 {
+    /* Mask all interrupts immediately so no stale NVIC/SysTick ISR can hijack the loader. */
+    __asm volatile("cpsid i" ::: "memory");
     /* Enable STM32F4 hardware CRC clock */
     RCC_AHB1ENR |= (1U << 12);
     flash_unlock();
@@ -94,10 +98,10 @@ void kitty_flashloader_entry(void)
         uint32_t err = 0U;
         if (cmd == 1U)
         {
-            /* Fast hardware CRC32 scan across STM32F4 sectors 0..sector_count-1 */
+            /* Fast hardware CRC32 scan across STM32F4 sectors 0..sector_count-1 (up to 24 / 2 MB) */
             uint32_t count = CTRL->sector_count;
-            if (count > 12U)
-                count = 12U;
+            if (count > 24U)
+                count = 24U;
             uint32_t addr = 0x08000000U;
             for (uint32_t s = 0U; s < count; ++s)
             {
@@ -115,15 +119,18 @@ void kitty_flashloader_entry(void)
         }
         else if (cmd == 2U)
         {
-            /* Erase only sectors marked in erase_mask */
+            /* Erase only sectors marked in erase_mask.
+             * RM0090 / ST HAL FLASH_Erase_Sector: Bank 1 sectors 0..11 use SNB 0..11;
+             * Bank 2 sectors 12..23 (STM32F427/F429 2 MB dual-bank) use SNB 16..27 (s + 4). */
             uint32_t mask = CTRL->erase_mask;
             FLASH_SR = FLASH_SR_ERRS;
-            for (uint32_t s = 0U; s < 12U; ++s)
+            for (uint32_t s = 0U; s < 24U; ++s)
             {
                 if ((mask & (1U << s)) == 0U)
                     continue;
+                uint32_t snb = (s > 11U) ? (s + 4U) : s;
                 flash_wait_busy();
-                FLASH_CR = FLASH_CR_SER | FLASH_CR_PSIZE_32 | (s << 3);
+                FLASH_CR = FLASH_CR_SER | FLASH_CR_PSIZE_32 | (snb << 3);
                 FLASH_CR |= FLASH_CR_STRT;
                 flash_wait_busy();
                 err |= (FLASH_SR & FLASH_SR_ERRS);

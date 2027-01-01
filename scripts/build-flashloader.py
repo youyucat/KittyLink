@@ -3,9 +3,9 @@
 
 Usage: python scripts/build-flashloader.py [--gcc-dir DIR]
 
-The loader is position-independent Thumb-2 code linked at 0x20000060; the ESP32-S3
+The loader is position-independent Thumb-2 code linked at 0x20000080; the ESP32-S3
 KittyFlash service copies the raw bytes to that SRAM address and starts the core at
-0x20000060, so the linker script puts kitty_flashloader_entry first in the image.
+0x20000080, so the linker script puts kitty_flashloader_entry first in the image.
 """
 import argparse
 import os
@@ -21,7 +21,7 @@ LD = os.path.join(ROOT, "firmware", "common", "flash", "stm32f4_flashloader.ld")
 OUT = os.path.join(
     ROOT, "firmware", "common", "flash", "stm32f4_flashloader_bin.hpp"
 )
-CODE_ADDR = 0x20000060
+CODE_ADDR = 0x20000080
 CODE_BUDGET = 0x20000800 - CODE_ADDR  # keep clear of the 2 KB stack at 0x20000800..0x20000FFF
 
 

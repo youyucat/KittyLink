@@ -22,6 +22,7 @@ using Ack = LibXR::Debug::SwdProtocol::Ack;
 constexpr uint32_t kDhcsr = 0xE000EDF0U;
 constexpr uint32_t kDcrsr = 0xE000EDF4U;
 constexpr uint32_t kDcrdr = 0xE000EDF8U;
+constexpr uint32_t kDemcr = 0xE000EDFCU;
 constexpr uint32_t kAircr = 0xE000ED0CU;
 
 constexpr uint32_t kCtrlCmdOff = 0x00U;
@@ -60,17 +61,43 @@ bool Service::Handle(const uint8_t* req, uint16_t len, uint8_t* resp, uint16_t c
   switch (static_cast<Op>(req[1]))
   {
     case Op::kHello:
+    {
+      const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+      uint16_t raw_limit = 0U;
+      if (largest >= 10240U)
+      {
+        raw_limit = 8192U;
+      }
+      else if (largest >= 5120U)
+      {
+        raw_limit = 4096U;
+      }
+      else if (largest >= 2560U)
+      {
+        raw_limit = 2048U;
+      }
+      uint8_t caps = kCapAll;
+      if (raw_limit == 0U)
+      {
+        caps = static_cast<uint8_t>(caps & ~kCapLz4);
+        raw_limit = kMaxChunkPayload;
+      }
       resp[1] = static_cast<uint8_t>(Status::kOk);
       resp[2] = kVersion;
-      resp[3] = kCapAll;
+      resp[3] = caps;
       WriteLe16(resp + 4U, kMaxChunkPayload);
-      WriteLe16(resp + 6U, static_cast<uint16_t>(kSlotSize));
+      WriteLe16(resp + 6U, raw_limit);
       out = 8U;
       return true;
+    }
     case Op::kAttachLoad:
       return HandleAttachLoad(req, len, resp, cap, out);
     case Op::kEraseMask:
       return HandleEraseMask(req, len, resp, cap, out);
+    case Op::kEraseMask32:
+      return HandleEraseMask32(req, len, resp, cap, out);
+    case Op::kPollStatus:
+      return HandlePollStatus(req, len, resp, cap, out);
     case Op::kWriteChunk:
       return HandleWriteChunk(req, len, resp, cap, out);
     case Op::kFinishVerify:
@@ -207,17 +234,27 @@ bool Service::WriteCoreReg(uint32_t reg_idx, uint32_t val)
 bool Service::WaitLoaderIdle(uint32_t timeout_ms, uint32_t& status_out)
 {
   const int64_t deadline = esp_timer_get_time() + static_cast<int64_t>(timeout_ms) * 1000LL;
+  int swd_errs = 0;
   while (esp_timer_get_time() < deadline)
   {
     uint32_t cmd = 1U;
     if (!MemRead32(kCtrlAddr + kCtrlCmdOff, cmd))
     {
-      return false;
+      if (++swd_errs >= 8)
+      {
+        status_out = 0xDEAD0000U;
+        return false;
+      }
+      (void)DpWrite(0x00U, 0x1EU);  // Clear STICKYERR/WDATAERR and retry
+      esp_rom_delay_us(200);
+      continue;
     }
+    swd_errs = 0;
     if (cmd == 0U)
     {
       return MemRead32(kCtrlAddr + kCtrlStatusOff, status_out);
     }
+    status_out = cmd;
     // The loader can stay busy for tens of milliseconds (8 KB program = ~32 ms, sector
     // erase = ~1 s). Polling via SWD in a tight loop only burns core 1 and SWD cycles;
     // a short backoff keeps the bus quiet with negligible added completion latency.
@@ -237,7 +274,7 @@ bool Service::HandleAttachLoad(const uint8_t* req, uint16_t len, uint8_t* resp, 
   }
   const uint16_t swd_khz = ReadLe16(req + 2U);
   const uint8_t sec_cnt = req[4];
-  if (sec_cnt == 0U || sec_cnt > 12U || cap < static_cast<uint16_t>(7U + sec_cnt * 4U))
+  if (sec_cnt == 0U || sec_cnt > kMaxSectors || cap < static_cast<uint16_t>(7U + sec_cnt * 4U))
   {
     resp[1] = static_cast<uint8_t>(Status::kBadArg);
     out = 2U;
@@ -281,11 +318,49 @@ bool Service::HandleAttachLoad(const uint8_t* req, uint16_t len, uint8_t* resp, 
     return true;
   }
 
-  uint8_t zero_ctrl[0x50] = {};
+  // Clean reset-halt via DEMCR.VC_CORERESET + AIRCR.SYSRESETREQ so running FreeRTOS/DMA/TIM/CAN
+  // peripherals and NVIC interrupts are reset cleanly before we overwrite SRAM and run the loader.
+  // Flush DEMCR first, clear sticky DHCSR.S_RESET_ST, then wait >=2 ms after SYSRESETREQ so we
+  // never mistake the pre-reset S_HALT bit for post-reset halt and clear VC_CORERESET too early.
+  uint32_t dhcsr_pre = 0U;
+  if (!MemWrite32(kDemcr, 0x00000001U) || !FlushApWrites() ||
+      !MemRead32(kDhcsr, dhcsr_pre) || !MemWrite32(kAircr, 0x05FA0004U))
+  {
+    resp[1] = static_cast<uint8_t>(Status::kSwdFail);
+    out = 2U;
+    return true;
+  }
+  esp_rom_delay_us(5000);
+  (void)DpWrite(0x00U, 0x1EU);  // Clear any SWD glitch during reset
+  bool halted = false;
+  const int64_t halt_deadline = esp_timer_get_time() + 150000LL;
+  while (esp_timer_get_time() < halt_deadline)
+  {
+    uint32_t dhcsr = 0U;
+    if (MemRead32(kDhcsr, dhcsr) && (dhcsr & (1U << 17U)) != 0U)
+    {
+      halted = true;
+      break;
+    }
+    (void)MemWrite32(kDhcsr, 0xA05F0003U);
+    esp_rom_delay_us(500);
+  }
+  if (!halted)
+  {
+    resp[1] = static_cast<uint8_t>(Status::kSwdFail);
+    out = 2U;
+    return true;
+  }
+  (void)MemWrite32(kDemcr, 0x00000000U);
+  // Freeze IWDG/WWDG while debugged (DBGMCU_APB1_FZ = 0xE0042008)
+  (void)MemWrite32(0xE0042008U, (1U << 12U) | (1U << 11U));
+
+  uint8_t zero_ctrl[0x80] = {};
   if (!MemWriteBlock32(kCtrlAddr, zero_ctrl, sizeof(zero_ctrl)) ||
       !MemWriteBlock32(kCodeAddr, kStm32F4Loader, sizeof(kStm32F4Loader)) ||
       !WriteCoreReg(13U, kStackTop) || !WriteCoreReg(15U, kCodeAddr) ||
-      !WriteCoreReg(16U, 0x01000000U) || !MemWrite32(kDhcsr, 0xA05F0001U))
+      !WriteCoreReg(16U, 0x01000000U) || !WriteCoreReg(20U, 0x00000001U) ||
+      !MemWrite32(kDhcsr, 0xA05F0009U))
   {
     resp[1] = static_cast<uint8_t>(Status::kSwdFail);
     out = 2U;
@@ -294,7 +369,8 @@ bool Service::HandleAttachLoad(const uint8_t* req, uint16_t len, uint8_t* resp, 
 
   uint32_t fl_status = 0U;
   if (!MemWrite32(kCtrlAddr + kCtrlSecCntOff, sec_cnt) ||
-      !MemWrite32(kCtrlAddr + kCtrlCmdOff, 1U) || !WaitLoaderIdle(2000U, fl_status))
+      !MemWrite32(kCtrlAddr + kCtrlCmdOff, 1U) || !FlushApWrites() ||
+      !WaitLoaderIdle(700U, fl_status))
   {
     resp[1] = static_cast<uint8_t>(Status::kLoaderTimeout);
     out = 2U;
@@ -318,20 +394,65 @@ bool Service::HandleAttachLoad(const uint8_t* req, uint16_t len, uint8_t* resp, 
 
   if (decomp_buf_ == nullptr)
   {
-    decomp_buf_ = static_cast<uint8_t*>(
-        heap_caps_malloc(kMaxRawChunk, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    static constexpr uint16_t kTrySizes[] = {8192U, 4096U, 2048U};
+    for (uint16_t try_sz : kTrySizes)
+    {
+      decomp_buf_ = static_cast<uint8_t*>(heap_caps_malloc(try_sz, MALLOC_CAP_8BIT));
+      if (decomp_buf_ != nullptr)
+      {
+        decomp_cap_ = try_sz;
+        break;
+      }
+    }
     if (decomp_buf_ == nullptr)
     {
-      resp[1] = static_cast<uint8_t>(Status::kLz4Err);
-      out = 2U;
-      return true;
+      // Fall back cleanly to uncompressed 960 B chunks (0 B heap needed)
+      decomp_cap_ = 0U;
     }
   }
 
   attached_ = true;
   active_slot_ = 0U;
-  pending_prog_ = false;
+  pending_loader_ = false;
+  pending_timeout_ms_ = 3000U;
   out = static_cast<uint16_t>(7U + sec_cnt * 4U);
+  return true;
+}
+
+bool Service::ExecuteErase(uint32_t mask, bool async_mode, uint8_t* resp, uint16_t& out)
+{
+  uint32_t fl_status = 0U;
+  if (mask != 0U)
+  {
+    if (!MemWrite32(kCtrlAddr + kCtrlEraseOff, mask) ||
+        !MemWrite32(kCtrlAddr + kCtrlCmdOff, 2U) || !FlushApWrites())
+    {
+      resp[1] = static_cast<uint8_t>(Status::kSwdFail);
+      out = 2U;
+      return true;
+    }
+    if (async_mode)
+    {
+      // Overlap sector erase on STM32F4 Flash controller with uploading the first
+      // WRITE_CHUNK into SRAM Ping buffer over AHB-AP; the first WRITE_CHUNK will
+      // wait for erase completion before issuing cmd=3.
+      pending_loader_ = true;
+      pending_timeout_ms_ = 25000U;
+      resp[1] = static_cast<uint8_t>(Status::kOk);
+      WriteLe32(resp + 2U, 0U);
+      out = 6U;
+      return true;
+    }
+    if (!WaitLoaderIdle(25000U, fl_status))
+    {
+      resp[1] = static_cast<uint8_t>(Status::kLoaderTimeout);
+      out = 2U;
+      return true;
+    }
+  }
+  resp[1] = static_cast<uint8_t>(fl_status == 0U ? Status::kOk : Status::kFlashErr);
+  WriteLe32(resp + 2U, fl_status);
+  out = 6U;
   return true;
 }
 
@@ -344,21 +465,61 @@ bool Service::HandleEraseMask(const uint8_t* req, uint16_t len, uint8_t* resp, u
     out = 2U;
     return true;
   }
-  const uint16_t mask = ReadLe16(req + 2U);
-  uint32_t fl_status = 0U;
-  if (mask != 0U)
+  return ExecuteErase(static_cast<uint32_t>(ReadLe16(req + 2U)), false, resp, out);
+}
+
+bool Service::HandleEraseMask32(const uint8_t* req, uint16_t len, uint8_t* resp, uint16_t cap,
+                                uint16_t& out)
+{
+  if (!attached_ || len < 7U || cap < 6U)
   {
-    if (!MemWrite32(kCtrlAddr + kCtrlEraseOff, mask) ||
-        !MemWrite32(kCtrlAddr + kCtrlCmdOff, 2U) || !WaitLoaderIdle(25000U, fl_status))
-    {
-      resp[1] = static_cast<uint8_t>(Status::kLoaderTimeout);
-      out = 2U;
-      return true;
-    }
+    resp[1] = static_cast<uint8_t>(attached_ ? Status::kBadArg : Status::kNotAttached);
+    out = 2U;
+    return true;
   }
+  const uint32_t mask = ReadLe32(req + 2U) & 0x00FFFFFFU;
+  const bool async_mode = (req[6] & kEraseFlagAsync) != 0U;
+  return ExecuteErase(mask, async_mode, resp, out);
+}
+
+bool Service::HandlePollStatus(const uint8_t* req, uint16_t len, uint8_t* resp, uint16_t cap,
+                               uint16_t& out)
+{
+  (void)req;
+  if (!attached_ || len < 2U || cap < 7U)
+  {
+    resp[1] = static_cast<uint8_t>(attached_ ? Status::kBadArg : Status::kNotAttached);
+    out = 2U;
+    return true;
+  }
+  uint32_t cmd = 1U;
+  if (!MemRead32(kCtrlAddr + kCtrlCmdOff, cmd))
+  {
+    resp[1] = static_cast<uint8_t>(Status::kSwdFail);
+    out = 2U;
+    return true;
+  }
+  if (cmd != 0U)
+  {
+    resp[1] = static_cast<uint8_t>(Status::kOk);
+    resp[2] = 1U;  // busy
+    WriteLe32(resp + 3U, 0U);
+    out = 7U;
+    return true;
+  }
+  uint32_t fl_status = 0U;
+  if (!MemRead32(kCtrlAddr + kCtrlStatusOff, fl_status))
+  {
+    resp[1] = static_cast<uint8_t>(Status::kSwdFail);
+    out = 2U;
+    return true;
+  }
+  pending_loader_ = false;
+  pending_timeout_ms_ = 3000U;
   resp[1] = static_cast<uint8_t>(fl_status == 0U ? Status::kOk : Status::kFlashErr);
-  WriteLe32(resp + 2U, fl_status);
-  out = 6U;
+  resp[2] = 0U;  // idle
+  WriteLe32(resp + 3U, fl_status);
+  out = 7U;
   return true;
 }
 
@@ -387,8 +548,8 @@ bool Service::HandleWriteChunk(const uint8_t* req, uint16_t len, uint8_t* resp, 
   if ((flags & kWriteFlagLz4) != 0U)
   {
     size_t dec_len = 0U;
-    if (decomp_buf_ == nullptr ||
-        !Lz4DecompressBlock(req + 11U, pay_len, decomp_buf_, kMaxRawChunk, dec_len) ||
+    if (decomp_buf_ == nullptr || raw_len > decomp_cap_ ||
+        !Lz4DecompressBlock(req + 11U, pay_len, decomp_buf_, decomp_cap_, dec_len) ||
         dec_len != raw_len)
     {
       resp[1] = static_cast<uint8_t>(Status::kLz4Err);
@@ -413,17 +574,21 @@ bool Service::HandleWriteChunk(const uint8_t* req, uint16_t len, uint8_t* resp, 
   }
 
   uint32_t fl_status = 0U;
-  if (pending_prog_)
+  if (pending_loader_)
   {
-    if (!WaitLoaderIdle(3000U, fl_status))
+    const uint32_t wait_ms = (pending_timeout_ms_ > 700U) ? 700U : pending_timeout_ms_;
+    pending_timeout_ms_ = 700U;
+    if (!WaitLoaderIdle(wait_ms, fl_status))
     {
+      pending_loader_ = false;
       resp[1] = static_cast<uint8_t>(Status::kLoaderTimeout);
-      out = 2U;
+      WriteLe32(resp + 2U, 0x00010000U | (fl_status & 0xFFFFU));
+      out = 6U;
       return true;
     }
     if (fl_status != 0U)
     {
-      pending_prog_ = false;
+      pending_loader_ = false;
       resp[1] = static_cast<uint8_t>(Status::kFlashErr);
       WriteLe32(resp + 2U, fl_status);
       out = 6U;
@@ -433,10 +598,12 @@ bool Service::HandleWriteChunk(const uint8_t* req, uint16_t len, uint8_t* resp, 
 
   if ((flags & kWriteFlagResetCrc) != 0U)
   {
-    if (!MemWrite32(kCtrlAddr + kCtrlCmdOff, 4U) || !WaitLoaderIdle(500U, fl_status))
+    if (!MemWrite32(kCtrlAddr + kCtrlCmdOff, 4U) || !FlushApWrites() ||
+        !WaitLoaderIdle(500U, fl_status))
     {
       resp[1] = static_cast<uint8_t>(Status::kLoaderTimeout);
-      out = 2U;
+      WriteLe32(resp + 2U, 0x00020000U | (fl_status & 0xFFFFU));
+      out = 6U;
       return true;
     }
   }
@@ -456,7 +623,8 @@ bool Service::HandleWriteChunk(const uint8_t* req, uint16_t len, uint8_t* resp, 
   }
 
   active_slot_ ^= 1U;
-  pending_prog_ = true;
+  pending_loader_ = true;
+  pending_timeout_ms_ = 3000U;
   resp[1] = static_cast<uint8_t>(Status::kOk);
   WriteLe32(resp + 2U, 0U);
   out = 6U;
@@ -473,15 +641,17 @@ bool Service::HandleFinishVerify(const uint8_t* req, uint16_t len, uint8_t* resp
     return true;
   }
   uint32_t fl_status = 0U;
-  if (pending_prog_)
+  if (pending_loader_)
   {
-    if (!WaitLoaderIdle(3000U, fl_status))
+    const uint32_t wait_ms = pending_timeout_ms_;
+    pending_loader_ = false;
+    pending_timeout_ms_ = 3000U;
+    if (!WaitLoaderIdle(wait_ms, fl_status))
     {
       resp[1] = static_cast<uint8_t>(Status::kLoaderTimeout);
       out = 2U;
       return true;
     }
-    pending_prog_ = false;
   }
   uint32_t crc32 = 0U;
   if (!MemRead32(kCtrlAddr + kCtrlCrcOff, crc32))
@@ -501,6 +671,7 @@ bool Service::HandleFinishVerify(const uint8_t* req, uint16_t len, uint8_t* resp
   {
     heap_caps_free(decomp_buf_);
     decomp_buf_ = nullptr;
+    decomp_cap_ = 0U;
   }
   resp[1] = static_cast<uint8_t>(fl_status == 0U ? Status::kOk : Status::kFlashErr);
   WriteLe32(resp + 2U, crc32);

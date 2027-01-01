@@ -300,9 +300,9 @@ extern "C" void app_main(void)
                               &TargetUartService::VendorRequestLength);
 #endif
   static KittyFlash::Service kitty_flash(GetSwdSet().swd);
-  probe.vendor.SetAux3Command(KittyFlash::kCmd, KittyFlash::kFeature,
-                              &KittyFlash::Service::HandleVendorCommand, &kitty_flash,
-                              &KittyFlash::Service::VendorRequestLength);
+  probe.vendor.SetExtraCommand(KittyFlash::kCmd, KittyFlash::kFeature,
+                               &KittyFlash::Service::HandleVendorCommand, &kitty_flash,
+                               &KittyFlash::Service::VendorRequestLength);
   radio_link.SetUsbPipe(
       [](void* ctx, uint8_t* out, uint16_t cap, uint16_t& len, uint32_t& epoch) -> bool
       { return static_cast<DapLink*>(ctx)->TryTakeCommand(out, cap, len, epoch); },

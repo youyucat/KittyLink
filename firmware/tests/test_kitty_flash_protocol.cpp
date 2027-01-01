@@ -20,6 +20,14 @@ TEST(kitty_flash_protocol_framing)
   const uint8_t erase[] = {kCmd, static_cast<uint8_t>(Op::kEraseMask), 0x05U, 0x00U};
   CHECK(RequestLength(erase, sizeof(erase), len) && len == 4U);
 
+  const uint8_t erase32[] = {
+      kCmd, static_cast<uint8_t>(Op::kEraseMask32), 0x05U, 0x00U, 0x01U, 0x00U, kEraseFlagAsync};
+  CHECK(RequestLength(erase32, sizeof(erase32), len) && len == 7U);
+  CHECK(!RequestLength(erase32, 6U, len));
+
+  const uint8_t poll[] = {kCmd, static_cast<uint8_t>(Op::kPollStatus)};
+  CHECK(RequestLength(poll, sizeof(poll), len) && len == 2U);
+
   std::vector<uint8_t> wr(11U + 16U, 0xABU);
   wr[0] = kCmd;
   wr[1] = static_cast<uint8_t>(Op::kWriteChunk);
@@ -55,12 +63,12 @@ TEST(kitty_flash_flashloader_image_layout)
 
   // 3. Flashloader binary sanity: entry must sit at kCodeAddr (the service starts the
   //    core at kCodeAddr, so anything else would execute a helper or literal data
-  //    first) and fit in the 0x20000060..0x200007FF code window above the control
-  //    block and below the 2 KB stack at 0x20000800..0x20000FFF.
+  //    first) and fit in the 0x20000080..0x200007FF code window above the 128-byte
+  //    dual-bank control block and below the 2 KB stack at 0x20000800..0x20000FFF.
   CHECK(sizeof(kStm32F4Loader) >= 128U && sizeof(kStm32F4Loader) <= 1024U);
   CHECK((sizeof(kStm32F4Loader) & 3U) == 0U);
-  CHECK(kCodeAddr == 0x20000060U);
-  CHECK(kCodeAddr >= kCtrlAddr + 0x50U);
+  CHECK(kCodeAddr == 0x20000080U);
+  CHECK(kCodeAddr >= kCtrlAddr + 0x80U);
   CHECK(kCodeAddr + sizeof(kStm32F4Loader) <= kStackTop - 2048U);
   // First instruction must be real Thumb code, not zero padding.
   CHECK(kStm32F4Loader[0] != 0U || kStm32F4Loader[1] != 0U);

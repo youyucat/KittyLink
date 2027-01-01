@@ -1,6 +1,6 @@
 # KittyLink
 
-> Current release: `v0.2.0`
+> Current release: `v0.3.0`
 
 KittyLink is a one-to-many wireless debug gateway for the **Horco DAP_HS ESP32-S3**:
 

@@ -43,6 +43,11 @@ class Service
                         uint16_t& out);
   bool HandleEraseMask(const uint8_t* req, uint16_t len, uint8_t* resp, uint16_t cap,
                        uint16_t& out);
+  bool HandleEraseMask32(const uint8_t* req, uint16_t len, uint8_t* resp, uint16_t cap,
+                         uint16_t& out);
+  bool HandlePollStatus(const uint8_t* req, uint16_t len, uint8_t* resp, uint16_t cap,
+                        uint16_t& out);
+  bool ExecuteErase(uint32_t mask, bool async_mode, uint8_t* resp, uint16_t& out);
   bool HandleWriteChunk(const uint8_t* req, uint16_t len, uint8_t* resp, uint16_t cap,
                         uint16_t& out);
   bool HandleFinishVerify(const uint8_t* req, uint16_t len, uint8_t* resp, uint16_t cap,
@@ -51,8 +56,10 @@ class Service
   LibXR::Debug::Swd& swd_;
   bool attached_ = false;
   uint8_t active_slot_ = 0U;
-  bool pending_prog_ = false;
+  bool pending_loader_ = false;
+  uint32_t pending_timeout_ms_ = 3000U;
   uint8_t* decomp_buf_ = nullptr;
+  uint16_t decomp_cap_ = 0U;
 };
 
 #endif  // ESP_PLATFORM

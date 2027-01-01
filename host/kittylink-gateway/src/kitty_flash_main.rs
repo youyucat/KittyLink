@@ -29,9 +29,16 @@ const KF_OP_ATTACH_LOAD: u8 = 0x01;
 const KF_OP_ERASE_MASK: u8 = 0x02;
 const KF_OP_WRITE_CHUNK: u8 = 0x03;
 const KF_OP_FINISH_VERIFY: u8 = 0x04;
+const KF_OP_ERASE_MASK32: u8 = 0x05;
+const KF_OP_POLL_STATUS: u8 = 0x06;
+
+const KF_CAP_DUAL_BANK: u8 = 0x08;
+const KF_CAP_ASYNC_ERASE: u8 = 0x10;
 
 const KF_FLAG_LZ4: u8 = 0x01;
 const KF_FLAG_RESET_CRC: u8 = 0x02;
+const KF_ERASE_FLAG_ASYNC: u8 = 0x01;
+const KF_MAX_SECTORS: usize = 24;
 const KF_MAX_CHUNK_PAYLOAD: usize = 960;
 const KF_PIPELINE_DEPTH: usize = 4;
 
@@ -50,9 +57,13 @@ struct Cli {
     #[arg(long, default_value = "")]
     token: String,
 
-    /// Receiver slot index (0..7)
+    /// Receiver slot index (0..7), ignored when --slots is provided
     #[arg(long, default_value_t = 0)]
     slot: u8,
+
+    /// Comma-separated receiver slots for batch flashing (e.g. --slots 0,1,2)
+    #[arg(long, value_delimiter = ',')]
+    slots: Vec<u8>,
 
     /// SWD clock in kHz (100..20000, default 10000 = 10 MHz IRAM fast path)
     #[arg(long, default_value_t = 10000)]
@@ -62,14 +73,19 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     full_erase: bool,
 
+    /// Disable async erase-upload overlap even when receiver supports it
+    #[arg(long, default_value_t = false)]
+    sync_erase: bool,
+
     /// Offline benchmark mode: compress image, compute sector CRCs, print projected timing
     #[arg(long, default_value_t = false)]
     dry_bench: bool,
 }
 
-/// STM32F407/F427 sector table (Bank 1: 4x16KB + 1x64KB + 7x128KB = 1 MB)
+/// STM32F407/F427 sector table (Bank 1: 0..11 = 1 MB, Bank 2: 12..23 = 1 MB; total 2 MB)
 pub fn stm32f4_sector_size(idx: usize) -> usize {
-    match idx {
+    let m = if idx >= 12 { idx - 12 } else { idx };
+    match m {
         0..=3 => 16 * 1024,
         4 => 64 * 1024,
         _ => 128 * 1024,
@@ -350,12 +366,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         img.push(0xFF);
     }
 
-    // Determine touched STM32F4 sectors (0..12)
+    // Determine touched STM32F4 sectors (0..24, up to 2 MB Dual Bank)
     let mut sec_count = 0usize;
     let mut covered = 0usize;
-    while covered < img.len() && sec_count < 12 {
+    while covered < img.len() && sec_count < KF_MAX_SECTORS {
         covered += stm32f4_sector_size(sec_count);
         sec_count += 1;
+    }
+    if img.len() > covered {
+        return Err(format!("image {} bytes exceeds 2 MB STM32F4 dual-bank limit", img.len()).into());
     }
 
     let mut host_sec_crc = Vec::with_capacity(sec_count);
@@ -397,44 +416,113 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let t0 = Instant::now();
+    let target_slots: Vec<u8> = if cli.slots.is_empty() {
+        vec![cli.slot]
+    } else {
+        cli.slots.clone()
+    };
+
+    let t_all = Instant::now();
     let mut stream = TcpStream::connect(&cli.gateway)?;
     stream.set_nodelay(true)?;
 
-    // 1. KLY1 HELLO + LEASE
+    // 1. KLY1 HELLO
     let hello = serde_json::to_vec(&json!({"version": 1, "token": cli.token}))?;
     write_kly1_frame(&mut stream, FRAME_HELLO, &hello)?;
     let _ = read_kly1_frame(&mut stream)?;
 
-    let lease = serde_json::to_vec(&json!({"slot": cli.slot, "wait": false}))?;
-    write_kly1_frame(&mut stream, FRAME_LEASE, &lease)?;
-    let _ = read_kly1_frame(&mut stream)?;
+    let mut passed = 0usize;
+    for &slot in &target_slots {
+        let t0 = Instant::now();
 
+        let lease = serde_json::to_vec(&json!({"slot": slot, "wait": false}))?;
+        write_kly1_frame(&mut stream, FRAME_LEASE, &lease)?;
+        let _ = read_kly1_frame(&mut stream)?;
+
+        let res = flash_one_slot(
+            &mut stream,
+            slot,
+            &cli,
+            &img,
+            sec_count,
+            &host_sec_crc,
+            &all_chunks,
+            t0,
+        );
+
+        let _ = write_kly1_frame(
+            &mut stream,
+            FRAME_RELEASE,
+            &serde_json::to_vec(&json!({"slot": slot}))?,
+        );
+        let _ = read_kly1_frame(&mut stream);
+
+        match res {
+            Ok(()) => passed += 1,
+            Err(e) => {
+                if target_slots.len() == 1 {
+                    return Err(e);
+                }
+                eprintln!("FAIL slot {slot}: {e}");
+            }
+        }
+    }
+
+    if target_slots.len() > 1 {
+        println!(
+            "=== Batch Summary: {passed}/{} slots passed in {:.0} ms ===",
+            target_slots.len(),
+            t_all.elapsed().as_secs_f64() * 1000.0
+        );
+        if passed != target_slots.len() {
+            return Err("one or more slots failed".into());
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flash_one_slot(
+    stream: &mut TcpStream,
+    slot: u8,
+    cli: &Cli,
+    img: &[u8],
+    sec_count: usize,
+    host_sec_crc: &[u32],
+    all_chunks: &[(usize, Vec<FlashChunk>)],
+    t0: Instant,
+) -> Result<(), Box<dyn std::error::Error>> {
     // 2. 0x8A HELLO
-    let hresp = send_dap_one(&mut stream, cli.slot, &[KF_CMD, KF_OP_HELLO])?;
+    let hresp = send_dap_one(stream, slot, &[KF_CMD, KF_OP_HELLO])?;
     if hresp.len() < 8 || hresp[0] != KF_CMD || hresp[1] != 0 {
         return Err(format!("receiver does not support KittyFlash 0x8A: {hresp:?}").into());
     }
+    let caps = hresp[3];
+    let has_dual_bank = (caps & KF_CAP_DUAL_BANK) != 0;
+    let use_async_erase = !cli.sync_erase && (caps & KF_CAP_ASYNC_ERASE) != 0;
+    if sec_count > 12 && !has_dual_bank {
+        return Err("image > 1 MB requires receiver firmware with Dual-Bank (0x8A 0x05) support".into());
+    }
 
-    // 3. 0x8A ATTACH_LOAD (upload 356B Flashloader + 3ms HW CRC32 scan)
+    // 3. 0x8A ATTACH_LOAD (upload Flashloader + HW CRC32 scan)
     let mut attach_req = [0u8; 5];
     attach_req[0] = KF_CMD;
     attach_req[1] = KF_OP_ATTACH_LOAD;
     attach_req[2..4].copy_from_slice(&cli.swd_khz.to_le_bytes());
     attach_req[4] = sec_count as u8;
-    let aresp = send_dap_one(&mut stream, cli.slot, &attach_req)?;
+    let aresp = send_dap_one(stream, slot, &attach_req)?;
     if aresp.len() < 7 + sec_count * 4 || aresp[1] != 0 {
         return Err(format!("ATTACH_LOAD failed: {aresp:?}").into());
     }
     let idcode = u32::from_le_bytes([aresp[2], aresp[3], aresp[4], aresp[5]]);
 
-    let mut erase_mask: u16 = 0;
+    let mut erase_mask: u32 = 0;
     let mut skipped = 0usize;
-    for s in 0..sec_count {
+    for (s, &expected_sec_crc) in host_sec_crc.iter().enumerate().take(sec_count) {
         let p = 7 + s * 4;
         let target_crc = u32::from_le_bytes([aresp[p], aresp[p + 1], aresp[p + 2], aresp[p + 3]]);
-        if cli.full_erase || target_crc != host_sec_crc[s] {
-            erase_mask |= 1u16 << s;
+        if cli.full_erase || target_crc != expected_sec_crc {
+            erase_mask |= 1u32 << s;
         } else {
             skipped += 1;
         }
@@ -442,21 +530,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let t_scan = t0.elapsed();
 
     if erase_mask == 0 {
-        let _ = send_dap_one(&mut stream, cli.slot, &[KF_CMD, KF_OP_FINISH_VERIFY, 1]);
-        let _ = write_kly1_frame(&mut stream, FRAME_RELEASE, &serde_json::to_vec(&json!({"slot": cli.slot}))?);
-        println!("Target 0x{idcode:08X} already identical across all {sec_count} sectors (0 B written, {:.0} ms)!",
-                 t0.elapsed().as_secs_f64() * 1000.0);
+        let _ = send_dap_one(stream, slot, &[KF_CMD, KF_OP_FINISH_VERIFY, 1]);
+        println!(
+            "slot {slot} | Target 0x{idcode:08X} already identical across all {sec_count} sectors (0 B written, {:.0} ms)!",
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
         return Ok(());
     }
 
-    // 4. 0x8A ERASE_MASK (only changed sectors!)
-    let mut erase_req = [0u8; 4];
-    erase_req[0] = KF_CMD;
-    erase_req[1] = KF_OP_ERASE_MASK;
-    erase_req[2..4].copy_from_slice(&erase_mask.to_le_bytes());
-    let eresp = send_dap_one(&mut stream, cli.slot, &erase_req)?;
-    if eresp.len() < 6 || eresp[1] != 0 {
-        return Err(format!("ERASE_MASK failed: {eresp:?}").into());
+    // 4. 0x8A ERASE_MASK32 (24-sector + non-blocking 0x06 poll to stay well under RadioLink 1s budget)
+    if has_dual_bank || use_async_erase {
+        let mut erase_req = [0u8; 7];
+        erase_req[0] = KF_CMD;
+        erase_req[1] = KF_OP_ERASE_MASK32;
+        erase_req[2..6].copy_from_slice(&erase_mask.to_le_bytes());
+        erase_req[6] = if use_async_erase { KF_ERASE_FLAG_ASYNC } else { 0 };
+        let eresp = send_dap_one(stream, slot, &erase_req)?;
+        if eresp.len() < 6 || eresp[1] != 0 {
+            return Err(format!("ERASE_MASK32 failed: {eresp:?}").into());
+        }
+        if use_async_erase {
+            let poll_start = Instant::now();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                let presp = send_dap_one(stream, slot, &[KF_CMD, KF_OP_POLL_STATUS])?;
+                if presp.len() < 7 || presp[1] != 0 {
+                    return Err(format!("POLL_STATUS failed during erase: {presp:?}").into());
+                }
+                if presp[2] == 0 {
+                    break;
+                }
+                if poll_start.elapsed().as_secs() > 30 {
+                    return Err("ERASE_MASK32 timed out while polling".into());
+                }
+            }
+        }
+    } else {
+        let mut erase_req = [0u8; 4];
+        erase_req[0] = KF_CMD;
+        erase_req[1] = KF_OP_ERASE_MASK;
+        erase_req[2..4].copy_from_slice(&(erase_mask as u16).to_le_bytes());
+        let eresp = send_dap_one(stream, slot, &erase_req)?;
+        if eresp.len() < 6 || eresp[1] != 0 {
+            return Err(format!("ERASE_MASK failed: {eresp:?}").into());
+        }
     }
     let t_erase = t0.elapsed();
 
@@ -466,8 +583,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut wire_sent = 0usize;
     let mut first = true;
 
-    for (s, chunks) in &all_chunks {
-        if (erase_mask & (1u16 << s)) == 0 {
+    for (s, chunks) in all_chunks {
+        if (erase_mask & (1u32 << s)) == 0 {
             continue;
         }
         let off = stm32f4_sector_offset(*s);
@@ -497,12 +614,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut in_flight = 0usize;
     for pkt in &write_packets {
         let mut frame_p = Vec::with_capacity(1 + pkt.len());
-        frame_p.push(cli.slot);
+        frame_p.push(slot);
         frame_p.extend_from_slice(pkt);
-        write_kly1_frame(&mut stream, FRAME_DAP, &frame_p)?;
+        write_kly1_frame(stream, FRAME_DAP, &frame_p)?;
         in_flight += 1;
         if in_flight >= KF_PIPELINE_DEPTH {
-            let (kind, resp) = read_kly1_frame(&mut stream)?;
+            let (kind, resp) = read_kly1_frame(stream)?;
             if kind != FRAME_DAP_RESP || resp.len() < 3 || resp[0] != 0 || resp[2] != 0 {
                 return Err(format!("WRITE_CHUNK failed: {resp:?}").into());
             }
@@ -510,7 +627,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     while in_flight > 0 {
-        let (kind, resp) = read_kly1_frame(&mut stream)?;
+        let (kind, resp) = read_kly1_frame(stream)?;
         if kind != FRAME_DAP_RESP || resp.len() < 3 || resp[0] != 0 || resp[2] != 0 {
             return Err(format!("WRITE_CHUNK tail failed: {resp:?}").into());
         }
@@ -518,8 +635,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // 6. 0x8A FINISH_VERIFY + reset run
-    let fresp = send_dap_one(&mut stream, cli.slot, &[KF_CMD, KF_OP_FINISH_VERIFY, 1])?;
-    let _ = write_kly1_frame(&mut stream, FRAME_RELEASE, &serde_json::to_vec(&json!({"slot": cli.slot}))?);
+    let fresp = send_dap_one(stream, slot, &[KF_CMD, KF_OP_FINISH_VERIFY, 1])?;
     if fresp.len() < 10 || fresp[1] != 0 {
         return Err(format!("FINISH_VERIFY failed: {fresp:?}").into());
     }
@@ -530,9 +646,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let total = t0.elapsed();
     println!(
-        "PASS KittyFlash 0x8A | ID=0x{idcode:08X} | skipped={skipped}/{sec_count} sectors | wire={wire_sent} B ({} pkts) | scan={:.0}ms erase={:.0}ms total={:.0}ms | HW_CRC32=0x{got_crc:08X}",
+        "PASS slot {slot} | KittyFlash 0x8A{} | ID=0x{idcode:08X} | skipped={skipped}/{sec_count} sectors | wire={wire_sent} B ({} pkts) | scan={:.0}ms erase{}={:.0}ms total={:.0}ms | HW_CRC32=0x{got_crc:08X}",
+        if use_async_erase { "+async" } else { "" },
         write_packets.len(),
         t_scan.as_secs_f64() * 1000.0,
+        if use_async_erase { "_dispatch" } else { "" },
         (t_erase - t_scan).as_secs_f64() * 1000.0,
         total.as_secs_f64() * 1000.0,
     );
@@ -576,5 +694,18 @@ mod tests {
             total_raw += c.raw_len as usize;
         }
         assert_eq!(total_raw, 16384);
+    }
+
+    #[test]
+    fn stm32f427_dual_bank_2mb_layout() {
+        let bank1: usize = (0..12).map(stm32f4_sector_size).sum();
+        let bank2: usize = (12..24).map(stm32f4_sector_size).sum();
+        assert_eq!(bank1, 1024 * 1024);
+        assert_eq!(bank2, 1024 * 1024);
+        assert_eq!(stm32f4_sector_offset(12), 1024 * 1024);
+        assert_eq!(stm32f4_sector_size(12), 16 * 1024);
+        assert_eq!(stm32f4_sector_size(16), 64 * 1024);
+        assert_eq!(stm32f4_sector_size(17), 128 * 1024);
+        assert_eq!(stm32f4_sector_offset(23) + stm32f4_sector_size(23), 2 * 1024 * 1024);
     }
 }

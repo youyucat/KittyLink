@@ -78,11 +78,6 @@ class DapVendor
   void SetAux2Command(uint8_t cmd, uint32_t feature, ExtraHandler handler, void* ctx,
                       ExtraLength length);
 
-  /// @brief 挂第四条附加命令（例如 0x8A KittyFlash 极速烧录）/ Attach a fourth extra command
-  ///        (e.g. 0x8A KittyFlash native high-speed flasher).
-  void SetAux3Command(uint8_t cmd, uint32_t feature, ExtraHandler handler, void* ctx,
-                      ExtraLength length);
-
   /// @brief 设置 USB 复位计数来源：连接在 USB 上时计数变了，连接和采样作废 / Set the USB
   ///        reset-count source: when the connection is on USB and the count changes, the
   ///        connection and sampling lapse.
@@ -236,11 +231,6 @@ class DapVendor
   ExtraHandler aux2_handler_ = nullptr;
   ExtraLength aux2_length_ = nullptr;
   void* aux2_ctx_ = nullptr;
-  uint8_t aux3_cmd_ = 0U;
-  uint32_t aux3_feature_ = 0U;
-  ExtraHandler aux3_handler_ = nullptr;
-  ExtraLength aux3_length_ = nullptr;
-  void* aux3_ctx_ = nullptr;
 
  public:
   /// @brief 处理一条命令 / Handle one command.
